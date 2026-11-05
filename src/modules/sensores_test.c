@@ -1,7 +1,7 @@
 #include "sensores_test.h"
 #include <math.h>
 
-#define FS 2500.0f
+#define FS 3000.0f
 #define PI 3.14159265358979f
 
 static uint32_t sample_index = 0;

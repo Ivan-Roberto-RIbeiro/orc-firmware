@@ -63,4 +63,7 @@ endmenu # Log levels
 #----------------------------------------------------------------------------#
 endif # NRF5340_AUDIO
 
+rsource "src/modules/Kconfig.semg_sim"
+rsource "src/modules/Kconfig.orc_profile"
+
 source "Kconfig.zephyr"

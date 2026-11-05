@@ -5,6 +5,7 @@
  */
 
 #include "ble_telemetry.h"
+#include "orc_controls.h"
 #include "sensor_hub.h"
 
 #include <zephyr/kernel.h>
@@ -14,28 +15,33 @@ LOG_MODULE_REGISTER(main, CONFIG_LOG_DEFAULT_LEVEL);
 
 int main(void)
 {
-    int ret;
+  int ret;
 
-    LOG_INF("=================================================");
-    LOG_INF(" Firmware Tiresias Sensor Hub (nRF5340) ");
-    LOG_INF("=================================================");
+  LOG_INF("=================================================");
+  LOG_INF(" Firmware Tiresias Sensor Hub (nRF5340) ");
+  LOG_INF("=================================================");
 
-    ret = sensor_hub_init();
-    if (ret != 0) {
-        LOG_ERR("Falha ao inicializar Sensor Hub: %d", ret);
-    }
+  ret = sensor_hub_init();
+  if (ret != 0) {
+    LOG_ERR("Falha ao inicializar Sensor Hub: %d", ret);
+  }
 
-    ret = ble_telemetry_init();
-    if (ret != 0) {
-        LOG_ERR("Falha ao inicializar BLE Telemetry: %d", ret);
-    }
+  ret = orc_controls_init();
+  if (ret)
+    LOG_WRN("Botoes ORC indisponiveis: %d", ret);
 
-    LOG_INF("Dispositivo anunciado como '%s'.", CONFIG_BT_DEVICE_NAME);
-    LOG_INF("Envie [0x01] na caracteristica de Controle para iniciar a transmissao.");
+  ret = ble_telemetry_init();
+  if (ret != 0) {
+    LOG_ERR("Falha ao inicializar BLE Telemetry: %d", ret);
+  }
 
-    while (1) {
-        k_msleep(5000);
-    }
+  LOG_INF("Dispositivo anunciado como '%s'.", CONFIG_BT_DEVICE_NAME);
+  LOG_INF("Envie [0x01] na caracteristica de Controle para iniciar a transmissao.");
 
-    return 0;
+  while (1) {
+    orc_controls_poll();
+    k_msleep(10);
+  }
+
+  return 0;
 }

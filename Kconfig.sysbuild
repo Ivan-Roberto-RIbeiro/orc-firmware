@@ -7,4 +7,11 @@
 config NRF_DEFAULT_IPC_RADIO
 	default y
 
+config ORC_MULTIMODE
+	bool "ORC: enable ECO and Precision"
+	default y
+	help
+	  Include both acquisition profiles in the main application image.
+	  Select the active profile through BLE while the stream is stopped.
+
 source "share/sysbuild/Kconfig"

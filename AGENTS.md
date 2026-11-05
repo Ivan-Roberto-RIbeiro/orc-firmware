@@ -22,3 +22,16 @@ Not allowed unless explicitly requested:
 - `cmake --build`
 - `ninja`
 - flashing/debugging commands
+
+## Contexto persistente e documentação obrigatória por IA
+
+Por solicitação do usuário, leia [resumo_agente.md](resumo_agente.md) antes de
+trabalhar neste projeto. Toda intervenção de IA deve ser registrada no projeto:
+objetivo, arquivos/comportamentos alterados, parâmetros antes/depois com unidades
+e motivo, bibliotecas/drivers e versões verificadas ou faixas declaradas,
+impactos entre projetos, verificações feitas, limitações e pendências.
+Atualize o resumo e os documentos técnicos afetados em `docs/`, acrescentando
+uma entrada de histórico antes de entregar. Não declare testes que não executou.
+Se a mudança afetar firmware/workstation/gateway, sincronize a documentação dos
+projetos afetados quando autorizado ou registre a sincronização pendente.
+Esta regra não autoriza builds, flash ou testes vedados pelo usuário/AGENTS.

@@ -1,28 +1,52 @@
 #ifndef BOARD_AUDIO_H
 #define BOARD_AUDIO_H
 
-#include <zephyr/kernel.h>
-#include <stdint.h>
+#include "orc_profile.h"
 #include <stdbool.h>
+#include <stdint.h>
+#include <zephyr/kernel.h>
 
-/**
- * @brief Inicializa a comunicacao com o CS47L63 (Line-In) via SPI
- *        e prepara o recebimento de audio PCM 16-bit via I2S.
- * 
- * @return 0 em caso de sucesso, erro negativo caso contrario
- */
+#define BOARD_AUDIO_BLOCK_SAMPLES ORC_MIC_SAMPLES
+
+struct board_audio_block {
+  uint32_t generation;
+  int16_t samples[BOARD_AUDIO_BLOCK_SAMPLES];
+};
+
+/** Initialize analog LINE TIP capture via CS47L63 and I2S. Returns 0 or negative errno. */
 int board_audio_init(void);
 
-/**
- * @brief Retorna a ultima amostra PCM 16-bit lida do I2S (do Line-In)
- * 
- * @return Amostra PCM 16-bit
- */
+/** Latest filtered PCM sample at the active rate; not a streaming interface. */
 int16_t board_audio_get_latest_sample(void);
 
-/**
- * @brief Retorna true se o áudio do conector P2 estiver inicializado e pronto
- */
+/** True when capture is initialized and no I2S buffer error was detected. */
 bool board_audio_is_ready(void);
+
+/** Schedule a fresh capture epoch; bit 0 of generation identifies the profile.
+ * Thread context; serialized by Sensor Hub. Returns immediately. Only the I2S
+ * ISR resets filters/partial blocks and stamps the new generation on samples.
+ */
+int board_audio_reset_stream(uint32_t generation);
+
+/** Read 40 samples with their capture generation. Single thread consumer.
+ * ECO: 20 ms at 2 kHz; Precision: 10 ms at 4 kHz. Reject stale generations in
+ * the consumer. Filters are primed before the first block of a new epoch.
+ */
+int board_audio_read_capture(struct board_audio_block* block, k_timeout_t timeout);
+
+/** Legacy sample-only wrapper: 40 consecutive PCM16 samples at the active rate.
+ * Single consumer, thread context only. Caller provides space for 40 samples.
+ * Returns 0 on success; negative errno on timeout, capture failure or overflow.
+ * On -EOVERFLOW the output is invalid and stale queued audio is discarded.
+ * The consumer must keep draining blocks even while BLE streaming is paused.
+ */
+int board_audio_read_block(int16_t samples[BOARD_AUDIO_BLOCK_SAMPLES], k_timeout_t timeout);
+
+/* Called by Sensor Hub under its control mutex; profile must be supported.
+ * Selection and generation are published atomically at the next DMA boundary.
+ * ECO always retains the required anti-alias FIR, even when low == 0.
+ */
+void board_audio_bandpass_get(enum orc_profile_id profile, uint16_t* low, uint16_t* high);
+int board_audio_bandpass_set(enum orc_profile_id profile, uint16_t low, uint16_t high, uint32_t generation);
 
 #endif /* BOARD_AUDIO_H */
