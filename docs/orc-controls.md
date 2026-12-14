@@ -39,19 +39,19 @@ desconexão, estado antigo ou firmware sem suporte. Confirmações expiram após
 Pelo USB, atualize também `C:/Orc-gateway` (HELLO v2, comando 06). Gateway v1
 continua recebendo sinais, mas não fornece o estado dos botões.
 
-Os GPIOs do Audio DK são B4=P0.06 (`sw3`) e B5=P0.05 (`sw4`), com debounce de
+Os GPIOs do Audio DK são VOL- (`sw0`/P0.02), VOL+ (`sw1`/P0.03), B4 (`sw3`/P0.06) e B5 (`sw4`/P0.05), com debounce de
 40 ms e um evento por pressão. Os dois canais sEMG físicos foram mapeados em
-**P0.04 (`AIN1`, conector `A0`)** e **P0.07 (`AIN5`, conector `A3`, com `&pwm0`
+**P0.04 (`AIN0`, conector `A0`)** e **P0.07 (`AIN3`, conector `A3`, com `&pwm0`
 desabilitado)** para não conflitar com B4/B5; nunca conecte sinais analógicos em
-P0.05 ou P0.06 enquanto os botões estiverem ativos.
+P0.02, P0.03, P0.05 ou P0.06 enquanto os botões estiverem ativos (VOL- diminui PGA 1 dB, VOL+ aumenta PGA 1 dB).
 
 
 ### Implementação
 
 - `src/modules/orc_controls.c`: GPIO/debounce, janela de calibração, gate PCM16,
   referência de gravidade e snapshot de estado protegido por mutex.
-- `src/modules/semg_adc.c`: captura SAADC real de 2 canais (`P0.04`/`AIN1` e
-  `P0.07`/`AIN5`, 12 bits, `ADC_GAIN_1_6` preservado = escala interna `0–3,6 V`; na Audio DK `PCA10121` com `VDD = 1,8 V`, limite elétrico nos pinos `0..2,1 V`), cadenciada por
+- `src/modules/semg_adc.c`: captura SAADC real de 2 canais (`P0.04`/`AIN0` e
+  `P0.07`/`AIN3`, 12 bits, `ADC_GAIN_1_6` preservado = escala interna `0–3,6 V`; na Audio DK `PCA10121` com `VDD = 1,8 V`, limite elétrico nos pinos `0..2,1 V`), cadenciada por
   `timer0` a 16 MHz (`1500 Hz` ECO / `2500 Hz` Precision) em fase com o áudio.
 - `sensor_hub.c`: drena captura mesmo parado; serializa START/calibração/perfil,
   aplica gate antes da quantização e transmite IMU relativa.
@@ -85,3 +85,8 @@ atraso de grupo; padrão 0–1500 mantém o caminho anterior.
 Requer firmware Audio DK com UUID ...def4 e, via USB, gateway v3.
 Sem suporte, os campos ficam indisponíveis; não são controles apenas visuais.
 Contrato, limites, consumo e verificações: `C:/orc-firmware/docs/audio-settings.md`.
+
+
+## Correção da inicialização dos botões (`ORC_HAS_BUTTONS`) — 07/11/2026
+
+Em `src/modules/orc_controls.c`, a guarda `#if defined(BTN_COUNT) && (BTN_COUNT > 0)` avaliava sempre como falsa no pré-processador porque `BTN_COUNT` é um valor de `enum orc_button_id` e não uma macro, fazendo `orc_controls_init()` retornar `-ENOTSUP` (`-134`) no boot e desabilitando a leitura de `sw0` (VOL-, `P0.02`), `sw1` (VOL+, `P0.03`), `sw3` (B4 / Gate, `P0.06`) e `sw4` (B5 / Zero IMU, `P0.05`). Foi definida a macro de pré-processador `ORC_HAS_BUTTONS` a partir de `DT_NODE_HAS_PROP(DT_ALIAS(sw0|sw1|sw3|sw4), gpios)` e substituídas as três ocorrências por `#if ORC_HAS_BUTTONS`, mantendo `enum orc_button_id`, `buttons[BTN_COUNT]`, debounce de `40 ms` e o polling de `10 ms` em `main.c`.

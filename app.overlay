@@ -1,14 +1,17 @@
 /*
  * DeviceTree Overlay para o projeto Tiresias (nRF5340 Audio DK)
  * Configuracao:
- * - I2C1: IMU BMI270 (Endereco 0x68) com IRQ no pino P1.14 para Pitch/Roll/Yaw a 50 Hz
- * - I2S0 + CS47L63: microfone analogico externo AMM-3738-B-R em LINE TIP/IN2L
+ * - I2C1: IMU BMI270 (Endereco 0x68) lida por polling a 50 Hz (sem IRQ) para Pitch/Roll/Yaw
+ * - CONFIG_ORC_LINE_IN_SEMG=y: sEMG no LINE IN (I2S0 + CS47L63, TIP - RING) e microfone PDM
+ *   externo no PDM0 (CLK P1.09, DATA P1.01); o SAADC abaixo nao e usado
+ * - CONFIG_ORC_LINE_IN_SEMG=n: microfone analogico em LINE TIP/IN2L e sEMG no SAADC:
  * - SAADC + TIMER0 (16 MHz): dois sEMGs fisicos (ECO 1500 Hz / Precision 2500 Hz):
- *     - Canal 0 (sEMG 1): P0.04 (AIN1, conector A0)
- *     - Canal 1 (sEMG 2): P0.07 (AIN5, conector A3; pwm0/pwmleds desabilitados)
+ *     - Canal 0 (sEMG 1): P0.04 (AIN0, conector A0)
+ *     - Canal 1 (sEMG 2): P0.07 (AIN3, conector A3; pwm0/pwmleds desabilitados)
  *     - P0.05 (Botao 5 / Zero IMU) e P0.06 (Botao 4 / Gate) permanecem livres
  */
 
+#include <zephyr/dt-bindings/adc/adc.h>
 #include <zephyr/dt-bindings/adc/nrf-saadc.h>
 
 / {
@@ -20,6 +23,8 @@
 		imu-dev = &bmi270;
 		adc-dev = &adc;
 		semg-timer = &timer0;
+		/* Modo teste UART: uart0 do app core = VCOM0 do J-Link (USB de debug). */
+		orc-uart = &uart0;
 	};
 
 	zephyr,user {
@@ -36,7 +41,7 @@
 	status = "disabled";
 };
 
-/* Libera P0.07 (PWM_OUT0 do LED RGB1 no DK) para leitura analogica de alta impedancia (AIN5). */
+/* Libera P0.07 (PWM_OUT0 do LED RGB1 no DK) para leitura analogica de alta impedancia (AIN3). */
 &pwm0 {
 	status = "disabled";
 };
@@ -49,7 +54,7 @@
 /* -------------------------------------------------------------------------
  * Barramento I2C1 - Conexao do IMU Bosch BMI270 (Standard Mode 100 kHz)
  * Pinos SDA e SCL: Padrao da nRF5340 Audio DK (P1.02 e P1.03)
- * Pino de Interrupcao IRQ (INT1): P1.14
+ * Leitura por polling (sem pino de interrupcao)
  * ------------------------------------------------------------------------- */
 &i2c1 {
 	status = "okay";
@@ -59,8 +64,8 @@
 	bmi270: bmi270@68 {
 		compatible = "bosch,bmi270";
 		reg = <0x68>;
-		/* INT1 fisico em P1.14; polling a 50 Hz nao exige IRQ. */
-		irq-gpios = <&gpio1 14 GPIO_ACTIVE_HIGH>;
+		/* Somente POLLING a 50 Hz (CONFIG_BMI270_TRIGGER_NONE=y, thread IMU_50Hz).
+		 * Sem irq-gpios: INT1/P1.14 nao e usado nem configurado. */
 		status = "okay";
 	};
 };
@@ -69,37 +74,67 @@
  * SAADC - Captura real de 2 canais sEMG (ECO 2x1500 Hz / Precision 2x2500 Hz)
  * Resolucao: 12-bit com referencia interna (0.6V) e ganho 1/6 (Escala 0-3.6V)
  * Mapeamento livre de conflito com Botoes 4 (P0.06) e 5 (P0.05):
- * - Canal 0 (sEMG 1): P0.04 = AIN1 (conector A0)
- * - Canal 1 (sEMG 2): P0.07 = AIN5 (conector A3)
+ * - Canal 0 (sEMG 1): P0.04 = AIN0 (conector A0)
+ * - Canal 1 (sEMG 2): P0.07 = AIN3 (conector A3)
+ * Aquisicao de 20 us. Sem polarizacao interna: a referencia do eletrodo vai ao GND.
  * ------------------------------------------------------------------------- */
 &adc {
 	status = "okay";
 	#address-cells = <1>;
 	#size-cells = <0>;
 
-	/* Canal 0: sEMG 1 -> P0.04 (AIN1 / A0) */
+	/* Canal 0: sEMG 1 -> P0.04 (AIN0 / A0) */
 	channel@0 {
 		reg = <0>;
 		zephyr,gain = "ADC_GAIN_1_6";
 		zephyr,reference = "ADC_REF_INTERNAL";
-		zephyr,acquisition-time = <ADC_ACQ_TIME_DEFAULT>;
-		zephyr,input-positive = <NRF_SAADC_AIN1>; /* P0.04 */
+		zephyr,acquisition-time = <ADC_ACQ_TIME(ADC_ACQ_TIME_MICROSECONDS, 20)>;
+		zephyr,input-positive = <NRF_SAADC_AIN0>; /* P0.04 */
 		zephyr,resolution = <12>;
 		zephyr,oversampling = <0>;
 	};
 
-	/* Canal 1: sEMG 2 -> P0.07 (AIN5 / A3) */
+	/* Canal 1: sEMG 2 -> P0.07 (AIN3 / A3) */
 	channel@1 {
 		reg = <1>;
 		zephyr,gain = "ADC_GAIN_1_6";
 		zephyr,reference = "ADC_REF_INTERNAL";
-		zephyr,acquisition-time = <ADC_ACQ_TIME_DEFAULT>;
-		zephyr,input-positive = <NRF_SAADC_AIN5>; /* P0.07 */
+		zephyr,acquisition-time = <ADC_ACQ_TIME(ADC_ACQ_TIME_MICROSECONDS, 20)>;
+		zephyr,input-positive = <NRF_SAADC_AIN3>; /* P0.07 */
 		zephyr,resolution = <12>;
 		zephyr,oversampling = <0>;
 	};
 };
 
+/* P1.09 fica no app core para o clock PDM; os demais pinos seguem encaminhados ao net core. */
+&gpio_fwd {
+    uart {
+        gpios = <&gpio1 8 0>, <&gpio1 11 0>, <&gpio1 10 0>;
+    };
+};
+
 &i2s0 {
     status = "okay";
+};
+
+/* -------------------------------------------------------------------------
+ * Modo teste UART (CONFIG_ORC_UART_LINK): uart0 do app core, pinos do board
+ * (TX P1.05 / RX P1.04) ligados internamente ao MCU de interface J-Link (VCOM0).
+ * Nivel 1,8 V interno da placa; nenhum fio externo e necessario.
+ * 115200 baud: taxa padrao da VCOM do J-Link (1 Mbaud nao respondeu na bancada,
+ * "Resposta UART expirou"). Padrao (mic 2 kHz/8 bit, sEMG 1,5 kHz/12 bit) usa ~7,3 kB/s
+ * de 11,5 kB/s sem LZ4; orcamento por configuracao em docs/uart-test-mode.md.
+ * ------------------------------------------------------------------------- */
+&uart0 {
+	status = "okay";
+	current-speed = <115200>;
+	/* Prioridade de IRQ 0 (acima do I2S0/SAADC/TIMER, que ficam em 1). No modo
+	 * interrupt-driven o UARTE recebe 1 byte por ENDRX e so rearma com STARTRX na
+	 * ISR; enquanto isso, so a FIFO interna de poucos bytes segura a linha (~0,35 a
+	 * 0,5 ms a 115200). A ISR do I2S filtra 64 amostras (FIR 385 + 321 taps em
+	 * 64 bits) a cada 1,33 ms e, com a mesma prioridade, atrasava a ISR da UART alem
+	 * disso: overrun no RX (PC -> DK), quadros do host perdidos, respostas expiradas.
+	 * O TX (DMA) nao era afetado. Sem ZLI, 0 continua mascaravel por irq_lock/spinlock.
+	 * IRQ 8 = UARTE0 no app core do nRF5340. */
+	interrupts = <8 0>;
 };

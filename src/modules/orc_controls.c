@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: LicenseRef-Nordic-5-Clause */
 #include "orc_controls.h"
 #include "sensor_hub.h"
+#include "board_audio.h"
 #include <math.h>
 #include <string.h>
 #include <zephyr/drivers/gpio.h>
@@ -363,21 +364,50 @@ void orc_controls_status(uint8_t value[ORC_CONTROLS_STATUS_SIZE])
   k_mutex_unlock(&controls_lock);
 }
 
-#if DT_NODE_HAS_PROP(DT_ALIAS(sw3), gpios) && DT_NODE_HAS_PROP(DT_ALIAS(sw4), gpios)
+#define ORC_HAS_BUTTONS (DT_NODE_HAS_PROP(DT_ALIAS(sw0), gpios) || DT_NODE_HAS_PROP(DT_ALIAS(sw1), gpios) \
+    || DT_NODE_HAS_PROP(DT_ALIAS(sw3), gpios) || DT_NODE_HAS_PROP(DT_ALIAS(sw4), gpios))
+
+enum orc_button_id {
+#if DT_NODE_HAS_PROP(DT_ALIAS(sw0), gpios)
+  BTN_VOL_DOWN,
+#endif
+#if DT_NODE_HAS_PROP(DT_ALIAS(sw1), gpios)
+  BTN_VOL_UP,
+#endif
+#if DT_NODE_HAS_PROP(DT_ALIAS(sw3), gpios)
+  BTN_GATE,
+#endif
+#if DT_NODE_HAS_PROP(DT_ALIAS(sw4), gpios)
+  BTN_ZERO_IMU,
+#endif
+  BTN_COUNT
+};
+
+#if ORC_HAS_BUTTONS
 static struct {
   struct gpio_dt_spec gpio;
   bool raw, stable;
   int64_t changed;
-} buttons[] = {
-  { .gpio = GPIO_DT_SPEC_GET(DT_ALIAS(sw3), gpios) },
-  { .gpio = GPIO_DT_SPEC_GET(DT_ALIAS(sw4), gpios) },
+} buttons[BTN_COUNT] = {
+#if DT_NODE_HAS_PROP(DT_ALIAS(sw0), gpios)
+  [BTN_VOL_DOWN] = { .gpio = GPIO_DT_SPEC_GET(DT_ALIAS(sw0), gpios) },
+#endif
+#if DT_NODE_HAS_PROP(DT_ALIAS(sw1), gpios)
+  [BTN_VOL_UP] = { .gpio = GPIO_DT_SPEC_GET(DT_ALIAS(sw1), gpios) },
+#endif
+#if DT_NODE_HAS_PROP(DT_ALIAS(sw3), gpios)
+  [BTN_GATE] = { .gpio = GPIO_DT_SPEC_GET(DT_ALIAS(sw3), gpios) },
+#endif
+#if DT_NODE_HAS_PROP(DT_ALIAS(sw4), gpios)
+  [BTN_ZERO_IMU] = { .gpio = GPIO_DT_SPEC_GET(DT_ALIAS(sw4), gpios) },
+#endif
 };
 static bool buttons_ready;
 #endif
 
 int orc_controls_init(void)
 {
-#if DT_NODE_HAS_PROP(DT_ALIAS(sw3), gpios) && DT_NODE_HAS_PROP(DT_ALIAS(sw4), gpios)
+#if ORC_HAS_BUTTONS
   for (size_t i = 0; i < ARRAY_SIZE(buttons); ++i) {
     if (!gpio_is_ready_dt(&buttons[i].gpio))
       return -ENODEV;
@@ -391,7 +421,7 @@ int orc_controls_init(void)
     buttons[i].raw = buttons[i].stable = ret != 0;
   }
   buttons_ready = true;
-  LOG_INF("Botao 4: gate 500 ms/toggle; botao 5: zero IMU; debounce 40 ms");
+  LOG_INF("Botoes: VOL-/VOL+ (ganho do microfone, 1 dB), Botao 4 (Gate), Botao 5 (Zero IMU); debounce 40 ms");
   return 0;
 #else
   return -ENOTSUP;
@@ -405,7 +435,7 @@ void orc_controls_poll(void)
   k_mutex_unlock(&controls_lock);
   if (timed_out)
     orc_controls_audio_gap();
-#if DT_NODE_HAS_PROP(DT_ALIAS(sw3), gpios) && DT_NODE_HAS_PROP(DT_ALIAS(sw4), gpios)
+#if ORC_HAS_BUTTONS
   if (!buttons_ready)
     return;
   int64_t now = k_uptime_get();
@@ -421,10 +451,28 @@ void orc_controls_poll(void)
     if (pressed != buttons[i].stable && now - buttons[i].changed >= 40) {
       buttons[i].stable = pressed;
       if (pressed) {
-        if (i == 0)
+#if DT_NODE_HAS_PROP(DT_ALIAS(sw0), gpios)
+        if (i == BTN_VOL_DOWN) {
+          board_audio_pga_gain_adjust(-1);
+          LOG_INF("Botao VOL- pressionado -> PGA: %u dB, digital: %d dB", board_audio_get_pga_gain(),
+              board_audio_get_digital_gain());
+        }
+#endif
+#if DT_NODE_HAS_PROP(DT_ALIAS(sw1), gpios)
+        if (i == BTN_VOL_UP) {
+          board_audio_pga_gain_adjust(+1);
+          LOG_INF("Botao VOL+ pressionado -> PGA: %u dB, digital: %d dB", board_audio_get_pga_gain(),
+              board_audio_get_digital_gain());
+        }
+#endif
+#if DT_NODE_HAS_PROP(DT_ALIAS(sw3), gpios)
+        if (i == BTN_GATE)
           sensor_hub_gate_toggle();
-        else
+#endif
+#if DT_NODE_HAS_PROP(DT_ALIAS(sw4), gpios)
+        if (i == BTN_ZERO_IMU)
           zero_imu();
+#endif
       }
     }
   }

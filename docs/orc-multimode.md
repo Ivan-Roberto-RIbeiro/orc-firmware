@@ -57,8 +57,8 @@ pacotes consecutivos podem conter a mesma leitura: `IMU_NEW` distingue atualiza�
 de repetição, e `imu_age_ms` informa a idade. Isso não converte a IMU para 100 Hz.
 
 Os dois canais sEMG agora usam captura SAADC física por padrão (`CONFIG_ORC_SEMG_SIMULATION=n`
-em `prj.conf`, módulo `src/modules/semg_adc.c`): **sEMG 1 em `P0.04` (`AIN1`, conector `A0`)** e
-**sEMG 2 em `P0.07` (`AIN5`, conector `A3`, com `&pwm0`, `pwmleds` e `&board_id` desabilitados)**,
+em `prj.conf`, módulo `src/modules/semg_adc.c`): **sEMG 1 em `P0.04` (`AIN0`, conector `A0`)** e
+**sEMG 2 em `P0.07` (`AIN3`, conector `A3`, com `&pwm0`, `pwmleds` e `&board_id` desabilitados)**,
 mantendo `zephyr,gain = "ADC_GAIN_1_6"` (escala interna `0–3,6 V` com `ADC_REF_INTERNAL = 0,6 V`;
 na Audio DK `PCA10121` com `VDD = 1,8 V`, respeitar o limite elétrico nos pinos de `0 V` a `VDD + 0,3 V = 2,1 V`), resolução de
 12 bits e `zephyr,oversampling = <0>`. A cadência usa `timer0` de 32 bits a 16 MHz (`1500 Hz` exatos

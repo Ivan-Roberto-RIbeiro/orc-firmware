@@ -13,7 +13,7 @@ struct board_audio_block {
   int16_t samples[BOARD_AUDIO_BLOCK_SAMPLES];
 };
 
-/** Initialize analog LINE TIP capture via CS47L63 and I2S. Returns 0 or negative errno. */
+/** Initialize LINE IN (CS47L63 + I2S) and, with CONFIG_ORC_LINE_IN_SEMG, the PDM microphone (PDM0). Returns 0 or negative errno. */
 int board_audio_init(void);
 
 /** Latest filtered PCM sample at the active rate; not a streaming interface. */
@@ -48,5 +48,21 @@ int board_audio_read_block(int16_t samples[BOARD_AUDIO_BLOCK_SAMPLES], k_timeout
  */
 void board_audio_bandpass_get(enum orc_profile_id profile, uint16_t* low, uint16_t* high);
 int board_audio_bandpass_set(enum orc_profile_id profile, uint16_t low, uint16_t high, uint32_t generation);
+
+/** Obter o ganho PGA analogico atual em dB (0..29 dB). */
+uint8_t board_audio_get_pga_gain(void);
+
+/** Ajustar o ganho PGA analogico em dB (0..29 dB). Retorna 0 em sucesso. */
+int board_audio_set_pga_gain(uint8_t gain_db);
+
+/** Ganho digital do microfone em dB (PDM0: -20..+20; IN2L_VOL: -20..+31; 0 dB no boot). */
+int8_t board_audio_get_digital_gain(void);
+
+/** Ajustar o ganho digital do microfone. 0 em sucesso, -EINVAL fora da faixa. */
+int board_audio_set_digital_gain(int8_t gain_db);
+
+/** Incrementar ou decrementar o ganho por delta_db (+1 ou -1 dB): PGA do microfone analogico,
+ * ou ganho digital do microfone PDM com CONFIG_ORC_LINE_IN_SEMG (o PGA passa a ser do sEMG). */
+int board_audio_pga_gain_adjust(int8_t delta_db);
 
 #endif /* BOARD_AUDIO_H */

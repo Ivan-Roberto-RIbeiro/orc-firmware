@@ -33,8 +33,20 @@ static atomic_t stream_generation;
 /* Control never waits for I2S/codec/BLE I/O while holding this mutex. */
 K_MUTEX_DEFINE(control_lock);
 static uint16_t settings_revision;
+/* Runtime per-sensor configuration (UART test mode), written under control_lock.
+ * PGA, digital mic gain and sEMG gain are read back from their drivers (buttons). */
+static struct orc_sensor_config sensor_config = {
+  .mic_rate_hz = 2000,
+  .mic_bits = 8,
+  .semg_rate_hz = 1500,
+  .semg_bits = 12,
+  .semg_gain = IS_ENABLED(CONFIG_ORC_LINE_IN_SEMG) ? 1 : 32,
+  .imu_rate_hz = 50,
+  .accel_range_g = 8,
+  .gyro_range_dps = 1000,
+};
 
-BUILD_ASSERT(SENSOR_HUB_SAMPLES_PER_PACKET == BOARD_AUDIO_BLOCK_SAMPLES);
+BUILD_ASSERT(SENSOR_HUB_SAMPLES_PER_PACKET % BOARD_AUDIO_BLOCK_SAMPLES == 0);
 
 /* Slab covers 2 s ECO / 1 s Precision; it cannot absorb sustained overload. */
 K_MSGQ_DEFINE(semg_blocks, sizeof(struct sensor_semg_block), 16, 4);
@@ -46,19 +58,88 @@ static struct {
 } imu_state;
 K_TIMER_DEFINE(imu_timer, NULL, NULL);
 
+/* Requested BMI270 setup (imu_lock); the IMU thread applies it between readings, so
+ * the driver is never reconfigured concurrently with sensor_sample_fetch(). */
+struct imu_setup {
+  uint8_t rate_hz;
+  uint8_t accel_g;
+  uint16_t gyro_dps;
+};
+static struct imu_setup imu_requested = { .rate_hz = 50, .accel_g = 8, .gyro_dps = 1000 };
+
+/* Accel ODR = polling rate; gyro ODR = 2x with OSR2 (~0.4 x ODR bandwidth, no aliasing
+ * at the polling rate). Ranges only change scaling inside the driver (SI units out). */
+static int imu_apply(const struct imu_setup* s)
+{
+  struct sensor_value attr = { .val1 = s->rate_hz, .val2 = 0 };
+  int ret = sensor_attr_set(bmi270_dev, SENSOR_CHAN_ACCEL_XYZ, SENSOR_ATTR_SAMPLING_FREQUENCY, &attr);
+  if (!ret) {
+    attr.val1 = s->accel_g;
+    ret = sensor_attr_set(bmi270_dev, SENSOR_CHAN_ACCEL_XYZ, SENSOR_ATTR_FULL_SCALE, &attr);
+  }
+  if (!ret) {
+    attr.val1 = s->gyro_dps;
+    ret = sensor_attr_set(bmi270_dev, SENSOR_CHAN_GYRO_XYZ, SENSOR_ATTR_FULL_SCALE, &attr);
+  }
+  if (!ret) {
+    attr.val1 = 2 * s->rate_hz;
+    ret = sensor_attr_set(bmi270_dev, SENSOR_CHAN_GYRO_XYZ, SENSOR_ATTR_SAMPLING_FREQUENCY, &attr);
+  }
+  if (!ret) {
+    attr.val1 = 2;
+    ret = sensor_attr_set(bmi270_dev, SENSOR_CHAN_GYRO_XYZ, SENSOR_ATTR_OVERSAMPLING, &attr);
+  }
+  return ret;
+}
+
+/* UART test-mode diagnostics; never consulted by the sample path. */
+static struct k_spinlock diag_lock;
+static bool imu_running;
+static struct {
+  uint16_t imu_valid, imu_invalid;
+  uint16_t audio_blocks, audio_gaps, slab_drops;
+  uint16_t mic_peak;
+  uint64_t mic_sum_sq;
+  uint32_t mic_samples;
+} diag;
+
+static inline uint16_t diag_inc(uint16_t value)
+{
+  return value == UINT16_MAX ? value : (uint16_t)(value + 1U);
+}
+
 static void imu_thread(void* p1, void* p2, void* p3)
 {
   ARG_UNUSED(p1);
   ARG_UNUSED(p2);
   ARG_UNUSED(p3);
-  k_timer_start(&imu_timer, K_NO_WAIT, K_MSEC(20));
+  k_spinlock_key_t setup_key = k_spin_lock(&imu_lock);
+  struct imu_setup applied = imu_requested;
+  k_spin_unlock(&imu_lock, setup_key);
+  uint32_t period_ms = 1000U / applied.rate_hz;
+  k_timer_start(&imu_timer, K_NO_WAIT, K_MSEC(period_ms));
   int64_t next_report = 0;
   uint32_t valid_readings = 0, invalid_readings = 0;
   uint32_t last_sample_ms = 0;
   while (1) {
     k_timer_status_sync(&imu_timer);
+    setup_key = k_spin_lock(&imu_lock);
+    struct imu_setup wanted = imu_requested;
+    k_spin_unlock(&imu_lock, setup_key);
+    if (wanted.rate_hz != applied.rate_hz || wanted.accel_g != applied.accel_g
+        || wanted.gyro_dps != applied.gyro_dps) {
+      int setup_ret = imu_apply(&wanted);
+      LOG_INF("BMI270 reconfigurado: %u Hz, accel +/-%u g, gyro +/-%u dps: %d", wanted.rate_hz, wanted.accel_g,
+          wanted.gyro_dps, setup_ret);
+      applied = wanted; /* No retry loop on failure; the next request retries. */
+      period_ms = 1000U / applied.rate_hz;
+      k_msleep(50); /* gyro startup after ODR change */
+      k_timer_start(&imu_timer, K_MSEC(period_ms), K_MSEC(period_ms));
+      last_sample_ms = 0;
+      continue;
+    }
     uint32_t sample_ms = k_uptime_get_32();
-    float dt_s = last_sample_ms ? (float)(sample_ms - last_sample_ms) * 0.001f : 0.02f;
+    float dt_s = last_sample_ms ? (float)(sample_ms - last_sample_ms) * 0.001f : (float)period_ms * 0.001f;
     last_sample_ms = sample_ms;
     struct sensor_value accel[3], gyro[3];
     bool valid = sensor_sample_fetch(bmi270_dev) == 0
@@ -85,14 +166,20 @@ static void imu_thread(void* p1, void* p2, void* p3)
     imu_state.yaw = yaw;
     imu_state.valid = valid;
     k_spin_unlock(&imu_lock, key);
+    key = k_spin_lock(&diag_lock);
+    if (valid)
+      diag.imu_valid = diag_inc(diag.imu_valid);
+    else
+      diag.imu_invalid = diag_inc(diag.imu_invalid);
+    k_spin_unlock(&diag_lock, key);
     if (valid)
       ++valid_readings;
     else
       ++invalid_readings;
     int64_t now = k_uptime_get();
     if (now >= next_report) {
-      LOG_INF("IMU real 50 Hz (6 eixos): validas=%u invalidas=%u pitch=%d roll=%d yaw=%d", valid_readings,
-          invalid_readings, pitch, roll, yaw);
+      LOG_INF("IMU real %u Hz (6 eixos): validas=%u invalidas=%u pitch=%d roll=%d yaw=%d", applied.rate_hz,
+          valid_readings, invalid_readings, pitch, roll, yaw);
       valid_readings = invalid_readings = 0;
       next_report = now + 5000;
     }
@@ -123,7 +210,8 @@ int sensor_hub_submit_semg_block(const struct sensor_semg_block* block)
   return k_msgq_put(&semg_blocks, block, K_NO_WAIT) == 0 ? 0 : -ENOBUFS;
 }
 
-#define SENSOR_PACKET_BLOCK_COUNT 100
+/* 50 x ~400 B = 1 s of 20 ms packets (packets now carry up to 80 PCM16 mic samples). */
+#define SENSOR_PACKET_BLOCK_COUNT 50
 K_MEM_SLAB_DEFINE(sensor_packet_slab, sizeof(struct sensor_packet_t), SENSOR_PACKET_BLOCK_COUNT, 4);
 K_FIFO_DEFINE(sensor_data_fifo);
 
@@ -153,12 +241,16 @@ void sensor_hub_status_get(struct sensor_hub_status* status)
   k_mutex_unlock(&control_lock);
 }
 
+/* The LINE IN block ends up to one 2 ms chunk plus the DMA offset after the microphone block. */
+#define SEMG_WAIT_MS (IS_ENABLED(CONFIG_ORC_LINE_IN_SEMG) ? 10 : 4)
 #define SENSOR_HUB_STACK_SIZE 2048
 /* Let Bluetooth RX (8) and its long workqueue (10) run before the producer. */
 #define SENSOR_HUB_PRIORITY 12
 BUILD_ASSERT(SENSOR_HUB_PRIORITY < CONFIG_NUM_PREEMPT_PRIORITIES);
+#ifdef CONFIG_BT /* Test mode (CONFIG_ORC_UART_LINK) builds without Bluetooth. */
 BUILD_ASSERT(SENSOR_HUB_PRIORITY > CONFIG_BT_RX_PRIO);
 BUILD_ASSERT(SENSOR_HUB_PRIORITY > CONFIG_BT_LONG_WQ_PRIO);
+#endif
 
 static K_THREAD_STACK_DEFINE(sensor_hub_stack, SENSOR_HUB_STACK_SIZE);
 static struct k_thread sensor_hub_thread_data;
@@ -170,16 +262,19 @@ int sensor_hub_init(void)
   LOG_INF("Perfis ORC: ECO%s; inicial=ECO; selecao apenas com stream parado",
       IS_ENABLED(CONFIG_ORC_MULTIMODE) ? " + PRECISION" : " somente");
 
-  int ret = board_audio_init();
-  if (ret) {
-    LOG_ERR("Falha ao inicializar captura de audio: %d", ret);
-    return ret;
+  /* A codec failure must not hide the other sensors: the IMU and SAADC are still
+   * initialized so the UART DIAG can report them. Without audio there is no capture
+   * epoch, so START fails (board_audio_reset_stream) and the producer thread is skipped. */
+  int audio_ret = board_audio_init();
+  if (audio_ret) {
+    LOG_ERR("Falha ao inicializar captura de audio: %d; IMU e SAADC seguem para diagnostico", audio_ret);
   }
 
+  int ret;
 #ifndef CONFIG_ORC_SEMG_SIMULATION
   ret = semg_adc_init();
   if (ret) {
-    LOG_ERR("Falha ao inicializar SAADC sEMG: %d; stream seguira sem SENSOR_FLAG_SEMG", ret);
+    LOG_ERR("Falha ao inicializar sEMG: %d; stream seguira sem SENSOR_FLAG_SEMG", ret);
   }
 #endif
 
@@ -194,31 +289,20 @@ int sensor_hub_init(void)
      */
     uint8_t chip_id = 0;
     int probe = i2c_is_ready_dt(&bmi270_bus) ? i2c_reg_read_byte_dt(&bmi270_bus, 0x00, &chip_id) : -ENODEV;
-    LOG_WRN("BMI270 CHIP_ID: ret=%d id=0x%02x esperado=0x24; IMU indisponivel", probe, chip_id);
+    LOG_WRN("BMI270 CHIP_ID (0x%02x): ret=%d id=0x%02x esperado=0x24; IMU indisponivel", bmi270_bus.addr, probe, chip_id);
+    if (probe != 0 && i2c_is_ready_dt(&bmi270_bus)) {
+      uint8_t alt_addr = bmi270_bus.addr ^ 0x01U;
+      uint8_t alt_id = 0;
+      if (i2c_reg_read_byte(bmi270_bus.bus, alt_addr, 0x00, &alt_id) == 0) {
+        LOG_WRN("IMU respondeu no endereco alternativo 0x%02x (CHIP_ID=0x%02x)!", alt_addr, alt_id);
+      }
+    }
   } else {
     LOG_INF("IMU REAL Bosch BMI270 detectado e pronto.");
 
-    struct sensor_value attr = { .val1 = 50, .val2 = 0 };
-    ret = sensor_attr_set(bmi270_dev, SENSOR_CHAN_ACCEL_XYZ, SENSOR_ATTR_SAMPLING_FREQUENCY, &attr);
-    if (!ret) {
-      attr.val1 = 1000;
-      attr.val2 = 0;
-      ret = sensor_attr_set(bmi270_dev, SENSOR_CHAN_GYRO_XYZ, SENSOR_ATTR_FULL_SCALE, &attr);
-    }
-    if (!ret) {
-      /* 100 Hz enables BMI270_GYR_FILT_PERF_OPT + NOISE_PERF in Zephyr's driver;
-       * OSR2 (~20.8 Hz bandwidth)
-       * prevents aliasing when polled at 50 Hz.
-       */
-      attr.val1 = 100;
-      attr.val2 = 0;
-      ret = sensor_attr_set(bmi270_dev, SENSOR_CHAN_GYRO_XYZ, SENSOR_ATTR_SAMPLING_FREQUENCY, &attr);
-    }
-    if (!ret) {
-      attr.val1 = 2;
-      attr.val2 = 0;
-      ret = sensor_attr_set(bmi270_dev, SENSOR_CHAN_GYRO_XYZ, SENSOR_ATTR_OVERSAMPLING, &attr);
-    }
+    /* Default 50 Hz: accel 50 Hz/+-8 g, gyro 100 Hz (BMI270_GYR_FILT_PERF_OPT + NOISE_PERF in
+     * the Zephyr driver, OSR2 ~20.8 Hz bandwidth)/+-1000 dps; reconfigurable over UART. */
+    ret = imu_apply(&imu_requested);
     if (ret) {
       LOG_ERR("BMI270: falha ao configurar 6 eixos (accel 50 Hz + gyro 100 Hz/1000 dps): %d", ret);
     } else {
@@ -227,8 +311,12 @@ int sensor_hub_init(void)
       k_thread_create(&imu_thread_data, imu_stack, K_THREAD_STACK_SIZEOF(imu_stack), imu_thread, NULL, NULL, NULL, 13,
           0, K_NO_WAIT);
       k_thread_name_set(&imu_thread_data, "IMU_50Hz");
+      imu_running = true;
     }
   }
+
+  if (audio_ret)
+    return audio_ret;
 
   k_thread_create(&sensor_hub_thread_data, sensor_hub_stack, K_THREAD_STACK_SIZEOF(sensor_hub_stack),
       (k_thread_entry_t)sensor_hub_thread, NULL, NULL, NULL, SENSOR_HUB_PRIORITY, 0, K_NO_WAIT);
@@ -252,14 +340,22 @@ void sensor_hub_thread(void* p1, void* p2, void* p3)
   uint32_t generation = sensor_hub_generation_get();
   int64_t last_warning = -1000;
   uint32_t slab_drops = 0;
+  /* At 4 kHz one 20 ms packet joins two consecutive 40-sample capture blocks. */
+  int16_t mic_accum[SENSOR_HUB_SAMPLES_PER_PACKET];
+  uint8_t mic_have = 0;
 
   while (1) {
     /* I2S determines the sample rate. Drain even when BLE is stopped. */
     /* ECO FIR priming plus the first block takes about 108 ms after reset. */
     int ret = board_audio_read_capture(&audio, K_MSEC(200));
     if (ret) {
-      if (ret != -ENOMSG)
+      mic_have = 0; /* never join blocks across a gap or an epoch purge */
+      if (ret != -ENOMSG) {
         orc_controls_audio_gap();
+        k_spinlock_key_t dkey = k_spin_lock(&diag_lock);
+        diag.audio_gaps = diag_inc(diag.audio_gaps);
+        k_spin_unlock(&diag_lock, dkey);
+      }
       if (ret == -ENOMSG)
         continue; /* The ISR intentionally purged an old capture epoch. */
       if (atomic_get(&is_streaming) && k_uptime_get() - last_warning >= 1000) {
@@ -282,6 +378,7 @@ void sensor_hub_thread(void* p1, void* p2, void* p3)
       generation = current_generation;
       packet_counter = 0;
       last_imu_ms = UINT32_MAX;
+      mic_have = 0;
     }
     if (audio.generation != generation) {
       k_mutex_unlock(&control_lock);
@@ -292,11 +389,35 @@ void sensor_hub_thread(void* p1, void* p2, void* p3)
       k_mutex_unlock(&control_lock);
       continue;
     }
+    /* Diagnostic mic level from filtered PCM16, measured before the gate. */
+    uint16_t block_peak = 0;
+    uint64_t block_sum_sq = 0;
+    for (size_t i = 0; i < BOARD_AUDIO_BLOCK_SAMPLES; ++i) {
+      int32_t v = audio.samples[i];
+      uint32_t mag = (uint32_t)(v < 0 ? -v : v);
+      block_peak = (uint16_t)MAX(block_peak, MIN(mag, (uint32_t)INT16_MAX));
+      block_sum_sq += (uint64_t)((int64_t)v * v);
+    }
+    k_spinlock_key_t dkey = k_spin_lock(&diag_lock);
+    diag.audio_blocks = diag_inc(diag.audio_blocks);
+    diag.mic_peak = MAX(diag.mic_peak, block_peak);
+    diag.mic_sum_sq += block_sum_sq;
+    diag.mic_samples += BOARD_AUDIO_BLOCK_SAMPLES;
+    k_spin_unlock(&diag_lock, dkey);
     /* Capture remains active while stopped so pre-START calibration sees real PCM. */
     orc_controls_audio(audio.samples, BOARD_AUDIO_BLOCK_SAMPLES, profile->mic_rate_hz);
     k_mutex_unlock(&control_lock);
-    if (!atomic_get(&is_streaming))
+    if (!atomic_get(&is_streaming)) {
+      mic_have = 0;
       continue;
+    }
+    if (mic_have + BOARD_AUDIO_BLOCK_SAMPLES > ARRAY_SIZE(mic_accum))
+      mic_have = 0; /* Unreachable with valid profiles; never write past mic_accum. */
+    memcpy(mic_accum + mic_have, audio.samples, sizeof(audio.samples));
+    mic_have += BOARD_AUDIO_BLOCK_SAMPLES;
+    if (mic_have < profile->mic_samples)
+      continue;
+    mic_have = 0;
 
     uint32_t sequence = packet_counter++;
     struct sensor_packet_t* packet;
@@ -306,6 +427,9 @@ void sensor_hub_thread(void* p1, void* p2, void* p3)
       (void)k_msgq_get(&semg_blocks, &dropped_emg, K_NO_WAIT);
 #endif
       ++slab_drops;
+      dkey = k_spin_lock(&diag_lock);
+      diag.slab_drops = diag_inc(diag.slab_drops);
+      k_spin_unlock(&diag_lock, dkey);
       if (k_uptime_get() - last_warning >= 1000) {
         LOG_WRN("Fila BLE cheia (%s): slab=%u/%u, descartes=%u blocos de %u ms", profile->name,
             k_mem_slab_num_used_get(&sensor_packet_slab), SENSOR_PACKET_BLOCK_COUNT, slab_drops, profile->block_ms);
@@ -318,6 +442,11 @@ void sensor_hub_thread(void* p1, void* p2, void* p3)
     packet->sequence_number = sequence;
     packet->captured_ms = k_uptime_get_32(); /* Readout time, not a hardware timestamp. */
     packet->generation = (uint32_t)generation;
+    packet->mic_samples = profile->mic_samples;
+    packet->mic_bits = profile->mic_bits;
+    packet->semg_samples = profile->semg_samples;
+    packet->semg_bits = profile->semg_bits;
+    packet->imu_rate_hz = sensor_config.imu_rate_hz;
     packet->flags = SENSOR_FLAG_AUDIO | SENSOR_FLAG_IMU_YAW;
     if (profile->id == ORC_PROFILE_PRECISION)
       packet->flags |= SENSOR_FLAG_PRECISION;
@@ -335,11 +464,8 @@ void sensor_hub_thread(void* p1, void* p2, void* p3)
       packet->imu_age_ms = age;
     }
     k_spin_unlock(&imu_lock, key);
-    for (size_t i = 0; i < BOARD_AUDIO_BLOCK_SAMPLES; ++i) {
-      int32_t v = audio.samples[i];
-      int32_t q = v >= 0 ? (v + 128) / 256 : -((-v + 128) / 256);
-      packet->mic[i] = (int8_t)CLAMP(q, -128, 127);
-    }
+    /* PCM16 kept; the UART link quantizes to mic_bits on the wire. */
+    memcpy(packet->mic, mic_accum, profile->mic_samples * sizeof(mic_accum[0]));
 #ifdef CONFIG_ORC_SEMG_SIMULATION
     /* Derive phase from sequence so dropped blocks advance both signals. */
     packet->semg_first_sample = sequence * profile->semg_samples;
@@ -353,7 +479,7 @@ void sensor_hub_thread(void* p1, void* p2, void* p3)
       int emg_ret = k_msgq_get(&semg_blocks, &emg, K_NO_WAIT);
       if (emg_ret != 0 && semg_adc_is_ready() && !waited) {
         waited = true;
-        emg_ret = k_msgq_get(&semg_blocks, &emg, K_MSEC(4));
+        emg_ret = k_msgq_get(&semg_blocks, &emg, K_MSEC(SEMG_WAIT_MS));
       }
       if (emg_ret != 0)
         break;
@@ -426,6 +552,74 @@ done:
   return err;
 }
 
+void sensor_hub_config_get(struct orc_sensor_config* out)
+{
+  k_mutex_lock(&control_lock, K_FOREVER);
+  *out = sensor_config;
+  out->mic_rate_hz = orc_profile_get(sensor_hub_generation_get() & ORC_PROFILE_MASK)->mic_rate_hz;
+  out->line_pga_db = board_audio_get_pga_gain(); /* VOL+/VOL- also change it */
+  out->mic_digital_db = board_audio_get_digital_gain();
+#ifndef CONFIG_ORC_SEMG_SIMULATION
+  out->semg_gain = semg_adc_get_gain();
+#endif
+  k_mutex_unlock(&control_lock);
+}
+
+int sensor_hub_config_set(const struct orc_sensor_config* in)
+{
+  int err = orc_config_validate(in);
+  if (err)
+    return err;
+  k_mutex_lock(&control_lock, K_FOREVER);
+  /* Snapshot under the same (recursive) lock as the comparison and the writes, so a
+   * concurrent START or profile change cannot slip between "read current" and "apply". */
+  struct orc_sensor_config cur;
+  sensor_hub_config_get(&cur);
+  bool structural = in->mic_rate_hz != cur.mic_rate_hz || in->mic_bits != cur.mic_bits
+      || in->semg_rate_hz != cur.semg_rate_hz || in->semg_bits != cur.semg_bits || in->imu_rate_hz != cur.imu_rate_hz
+      || in->accel_range_g != cur.accel_range_g || in->gyro_range_dps != cur.gyro_range_dps;
+  if (structural && (sensor_hub_is_running() || orc_controls_calibrating())) {
+    err = -EBUSY;
+    goto done;
+  }
+  /* Gains: live, even while streaming (a step in amplitude, no new generation). */
+  if (in->line_pga_db != cur.line_pga_db)
+    err = board_audio_set_pga_gain(in->line_pga_db);
+  if (!err && in->mic_digital_db != cur.mic_digital_db)
+    err = board_audio_set_digital_gain(in->mic_digital_db);
+  if (err)
+    goto done;
+#ifndef CONFIG_ORC_SEMG_SIMULATION
+  semg_adc_set_gain(in->semg_gain);
+#endif
+  if (structural) {
+    enum orc_profile_id id = in->mic_rate_hz == 4000 ? ORC_PROFILE_PRECISION : ORC_PROFILE_ECO;
+    bool chain_changed = (uint32_t)id != (sensor_hub_generation_get() & ORC_PROFILE_MASK);
+    uint32_t generation = next_generation(id);
+    err = board_audio_reset_stream(generation);
+    if (err)
+      goto done;
+    orc_profile_configure(in->mic_bits, in->semg_rate_hz, in->semg_bits);
+    k_spinlock_key_t key = k_spin_lock(&imu_lock);
+    imu_requested = (struct imu_setup) {
+      .rate_hz = in->imu_rate_hz, .accel_g = in->accel_range_g, .gyro_dps = in->gyro_range_dps
+    };
+    k_spin_unlock(&imu_lock, key);
+    if (chain_changed)
+      orc_controls_reset_gate(); /* A threshold belongs to the selected FIR/rate. */
+    purge_pending_packets();
+    atomic_set(&stream_generation, (atomic_val_t)generation);
+  }
+  sensor_config = *in;
+  ++settings_revision;
+  LOG_INF("Config sensores: mic %u Hz/%u bit, LINE IN PGA %u dB, mic dig %+d dB | sEMG %u Hz/%u bit x%u | IMU %u Hz %u g %u dps%s",
+      in->mic_rate_hz, in->mic_bits, in->line_pga_db, in->mic_digital_db, in->semg_rate_hz, in->semg_bits,
+      in->semg_gain, in->imu_rate_hz, in->accel_range_g, in->gyro_range_dps, structural ? " (nova sessao)" : "");
+done:
+  k_mutex_unlock(&control_lock);
+  return err;
+}
+
 int sensor_hub_gate_toggle(void)
 {
   k_mutex_lock(&control_lock, K_FOREVER);
@@ -465,13 +659,14 @@ int sensor_hub_start(void)
   atomic_set(&stream_generation, (atomic_val_t)generation);
   atomic_set(&is_streaming, 1);
   k_mutex_unlock(&control_lock);
-  LOG_INF("START %s: mic=%u Hz/8bit sEMG=2x%u Hz/%ubit bloco=%u ms sessao=%u", profile->name, profile->mic_rate_hz,
-      profile->semg_rate_hz, profile->semg_bits, profile->block_ms, generation);
+  LOG_INF("START %s: mic=%u Hz/%ubit sEMG(L-R)=%u Hz/%ubit IMU=%u Hz bloco=%u ms sessao=%u", profile->name,
+      profile->mic_rate_hz, profile->mic_bits, profile->semg_rate_hz, profile->semg_bits, sensor_config.imu_rate_hz,
+      profile->block_ms, generation);
 #ifdef CONFIG_ORC_SEMG_SIMULATION
   LOG_WRN("START com sEMG SIMULADO: %s; LZ4 + BLE reais", semg_sim_mode_name());
 #else
-  LOG_INF("START com sEMG SAADC real (%s): P0.04 (AIN1/A0) + P0.07 (AIN5/A3)",
-      semg_adc_is_ready() ? "ativo" : "indisponivel");
+  LOG_INF("START com sEMG real (%s): %s", semg_adc_is_ready() ? "ativo" : "indisponivel",
+      IS_ENABLED(CONFIG_ORC_LINE_IN_SEMG) ? "LINE IN, TIP - RING" : "SAADC, P0.04 (A0) - P0.07 (A3)");
 #endif
   return 0;
 }
@@ -520,6 +715,40 @@ int sensor_hub_set_profile(enum orc_profile_id id)
     LOG_INF("Perfil selecionado: %s; stream parado; banda %u-%u Hz", profile->name, low, high);
   }
   return ret;
+}
+
+void sensor_hub_diag_take(struct sensor_hub_diag* out)
+{
+  if (!out)
+    return;
+  memset(out, 0, sizeof(*out));
+  out->streaming = sensor_hub_is_running();
+  out->profile = (uint8_t)(sensor_hub_generation_get() & ORC_PROFILE_MASK);
+  out->imu_present = imu_running;
+  out->imu_age_ms = UINT16_MAX;
+  uint32_t now = k_uptime_get_32();
+  k_spinlock_key_t key = k_spin_lock(&imu_lock);
+  if (imu_running && imu_state.sampled_ms) {
+    uint32_t age = now - imu_state.sampled_ms;
+    out->imu_age_ms = (uint16_t)MIN(age, (uint32_t)(UINT16_MAX - 1U));
+    out->imu_valid = imu_state.valid && age <= 100U;
+    out->pitch = imu_state.pitch;
+    out->roll = imu_state.roll;
+    out->yaw = imu_state.yaw;
+  }
+  k_spin_unlock(&imu_lock, key);
+  key = k_spin_lock(&diag_lock);
+  out->imu_valid_count = diag.imu_valid;
+  out->imu_invalid_count = diag.imu_invalid;
+  out->audio_blocks = diag.audio_blocks;
+  out->audio_gaps = diag.audio_gaps;
+  out->slab_drops = diag.slab_drops;
+  out->mic_peak = diag.mic_peak;
+  uint64_t sum_sq = diag.mic_sum_sq;
+  uint32_t samples = diag.mic_samples;
+  memset(&diag, 0, sizeof(diag));
+  k_spin_unlock(&diag_lock, key);
+  out->mic_rms = samples ? (uint16_t)MIN(sqrtf((float)((double)sum_sq / samples)), (float)INT16_MAX) : 0U;
 }
 
 bool sensor_hub_is_running(void)

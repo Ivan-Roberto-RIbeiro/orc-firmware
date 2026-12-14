@@ -9085,6 +9085,8 @@ static const int32_t mic_bp_300_1500[ECO_FIR_TAPS] = {
   5694,
 };
 
+#include "mic_bp_100_600.inc"
+
 static const struct mic_bandpass_preset mic_bandpass_presets[] = {
   { 0, 500, mic_bp_0_500 },
   { 0, 700, mic_bp_0_700 },
@@ -9116,7 +9118,8 @@ static const struct mic_bandpass_preset mic_bandpass_presets[] = {
   { 300, 940, mic_bp_300_940 },
   { 300, 1200, mic_bp_300_1200 },
   { 300, 1500, mic_bp_300_1500 },
+  { 100, 600, mic_bp_100_600 },
 };
-#define MIC_BANDPASS_DEFAULT_ECO 17
+#define MIC_BANDPASS_DEFAULT_ECO 30
 #define MIC_BANDPASS_DEFAULT_PRECISION 4
 #endif

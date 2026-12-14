@@ -65,5 +65,6 @@ endif # NRF5340_AUDIO
 
 rsource "src/modules/Kconfig.semg_sim"
 rsource "src/modules/Kconfig.orc_profile"
+rsource "src/modules/Kconfig.uart_link"
 
 source "Kconfig.zephyr"

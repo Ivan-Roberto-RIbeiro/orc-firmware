@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: LicenseRef-Nordic-5-Clause
+#
+# ORC test mode: telemetry/control over UART instead of BLE.
+
+config ORC_UART_LINK
+    bool "ORC test mode: telemetry and control over UART (replaces BLE telemetry)"
+    default n
+    # Dependencies only (no select): selecting CRC here creates a Kconfig loop with
+    # UART_MCUMGR (depends on CRC, selects UART_INTERRUPT_DRIVEN). Enable them in prj.conf.
+    depends on SERIAL && UART_INTERRUPT_DRIVEN && CRC && RING_BUFFER
+    help
+      Sends self-describing wire v6 sensor packets (20 ms, bit-packed mic and
+      sEMG blocks, each LZ4-compressed when smaller) inside CRC32 frames on the
+      UART aliased as "orc-uart" (Audio DK
+      uart0 -> J-Link VCOM0 over the debug USB). Also streams a per-sensor/
+      per-channel DIAG frame. The BLE telemetry service is not compiled and
+      bt_enable() is not called. Protocol: docs/uart-test-mode.md.
+
+if ORC_UART_LINK
+
+config ORC_UART_LINK_TX_BUFFER_SIZE
+    int "UART TX ring buffer in bytes"
+    default 8192
+    range 1024 32768
+    help
+      Whole frames are dropped (and counted) when this buffer is full;
+      a frame is never split.
+
+config ORC_UART_LINK_WATCHDOG_MS
+    int "Stop streaming after this many ms without a host frame"
+    default 3000
+    range 500 60000
+    help
+      Equivalent to a BLE disconnect: the host pings every 1 s. When the
+      COM port closes, an active stream stops; the sensor configuration
+      (rates, bit widths, gains, mic chain) is kept.
+
+config ORC_UART_LINK_DIAG_PERIOD_MS
+    int "Period of the unsolicited DIAG frame in ms"
+    default 250
+    range 50 5000
+
+config ORC_LINE_IN_SEMG
+    bool "sEMG on LINE IN (TIP - RING) and PDM microphone on the nRF5340 (P1.09/P1.01)"
+    default n
+    depends on !ORC_SEMG_SIMULATION
+    select NRFX_PDM
+    help
+      The codec captures IN2L (LINE TIP) and IN2R (LINE RING) with the same analog gain,
+      the firmware subtracts them and sends the result as the sEMG channel. The microphone
+      is an external PDM part read by the nRF5340 PDM0: clock on P1.09, data on P1.01.
+      Header P15 (codec PDM2) shares IN2 with LINE IN and cannot be used at the same time.
+      With n, LINE TIP is an analog microphone and the sEMG uses the SAADC on A0/A3.
+
+config ORC_PDM_MIC_LR_VDD
+    bool "PDM microphone L/R pin tied to VDD"
+    default n
+    depends on ORC_LINE_IN_SEMG
+    help
+      With L/R at GND (n) the DMM-3526-B-R drives data while the clock is low, sampled at the
+      rising edge. With L/R at VDD (y) it drives data while the clock is high, sampled at the
+      falling edge.
+
+endif # ORC_UART_LINK

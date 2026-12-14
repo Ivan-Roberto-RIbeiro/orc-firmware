@@ -28,11 +28,15 @@
 
 #define CS47L63_SOFT_RESET_VAL 0x5A000000
 
-/* AMM-3738-B-R on LINE TIP / IN2LP. Use +10 dB PGA gain (reduced from +29 dB); check level on the real signal.
+/* Analog gain of LINE IN: +25 dB for the sEMG (TIP and RING), +20 dB for an analog microphone on TIP.
  * DS1249F2 Table 4-3: PGA codes 0x40..0x5D = 0..29 dB in 1 dB steps.
  * Digital volume remains 0 dB (0x80); MUTE remains clear.
  */
-#define LINE_MIC_ANALOG_GAIN_DB 10U
+#ifdef CONFIG_ORC_LINE_IN_SEMG
+#define LINE_MIC_ANALOG_GAIN_DB 25U
+#else
+#define LINE_MIC_ANALOG_GAIN_DB 20U
+#endif
 #if LINE_MIC_ANALOG_GAIN_DB > 29U
 #error "LINE_MIC_ANALOG_GAIN_DB must be between 0 and 29 dB"
 #endif
@@ -115,8 +119,8 @@ const uint32_t analog_headset_enable[][2] = {
   { CS47L63_ASP1TX2_INPUT1, 0x800010 }, /* Duplica mono pro direito */
 };
 
-/* External analog MEMS: OUT -> LINE TIP, VDD supplied externally.
- * The board AC-couples LINE TIP to IN2LP. No MICBIAS is needed here.
+/* LINE IN: sEMG electrodes on TIP and RING, or an analog MEMS microphone on TIP.
+ * The board AC-couples TIP to IN2LP and RING to IN2RP. No MICBIAS is needed here.
  */
 const uint32_t line_in_enable[][2] = {
   /* Configure while disabled: analog, high performance, no PDM clock. */
@@ -125,15 +129,28 @@ const uint32_t line_in_enable[][2] = {
 
   /* Single-ended IN2LP; ADC uses SAMPLE_RATE1 (48 kHz). */
   { CS47L63_IN2L_CONTROL1, 0x10000000 },
-  { CS47L63_IN2L_CONTROL2, LINE_MIC_CONTROL2 }, /* +10 dB: 0x00800094 */
+  { CS47L63_IN2L_CONTROL2, LINE_MIC_CONTROL2 }, /* +25 dB: 0x008000B2; +20 dB: 0x008000A8 */
   { CS47L63_INPUT_CONTROL3, CS47L63_IN_VU_MASK },
 
+#ifdef CONFIG_ORC_LINE_IN_SEMG
+  /* sEMG: single-ended IN2RP (LINE RING) matched to IN2L, subtracted in software. */
+  { CS47L63_IN2R_CONTROL1, 0x10000000 },
+  { CS47L63_IN2R_CONTROL2, LINE_MIC_CONTROL2 },
+  { CS47L63_INPUT_CONTROL3, CS47L63_IN_VU_MASK },
+
+  { CS47L63_INPUT_CONTROL, CS47L63_IN2L_EN | CS47L63_IN2R_EN },
+
+  /* IN2L in the left I2S slot, IN2R in the right one. */
+  { CS47L63_ASP1TX1_INPUT1, 0x800012 },
+  { CS47L63_ASP1TX2_INPUT1, 0x800013 },
+#else
   /* Only IN2L enabled; unused inputs remain disabled/muted after reset. */
   { CS47L63_INPUT_CONTROL, CS47L63_IN2L_EN },
 
   /* Duplicate mono IN2L into both I2S slots. Capture consumes the left. */
   { CS47L63_ASP1TX1_INPUT1, 0x800012 },
   { CS47L63_ASP1TX2_INPUT1, 0x800012 },
+#endif
 };
 
 /* Set up output */

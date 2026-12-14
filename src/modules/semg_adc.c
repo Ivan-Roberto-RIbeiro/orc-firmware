@@ -13,7 +13,12 @@
 #include <zephyr/drivers/counter.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
+#include <zephyr/sys/atomic.h>
 #include <zephyr/sys/util.h>
+
+#include <hal/nrf_saadc.h>
+#include <math.h>
+#include <string.h>
 
 LOG_MODULE_REGISTER(semg_adc, CONFIG_LOG_DEFAULT_LEVEL);
 
@@ -26,6 +31,8 @@ BUILD_ASSERT(DT_PROP_LEN(DT_PATH(zephyr_user), io_channels) == SENSOR_HUB_SEMG_C
 BUILD_ASSERT(DT_NODE_HAS_STATUS_OKAY(DT_ALIAS(semg_timer)),
     "Alias semg-timer deve apontar para um timer de hardware habilitado");
 
+BUILD_ASSERT(IS_ENABLED(CONFIG_ADC_ASYNC), "sEMG precisa de CONFIG_ADC_ASYNC para limitar a espera");
+
 #define SEMG_ADC_DT_SPEC(node_id, prop, idx) ADC_DT_SPEC_GET_BY_IDX(node_id, idx),
 
 static const struct adc_dt_spec semg_channels[SENSOR_HUB_SEMG_CHANNELS]
@@ -35,11 +42,10 @@ static const struct device* const timer_dev = DEVICE_DT_GET(DT_ALIAS(semg_timer)
 
 #define SEMG_TIMER_CHAN_ID 0U
 #define SEMG_TIMER_FREQ_HZ 16000000U
-/* Precision: 16 MHz / 2500 Hz = 6400 ticks exatos (400.000 us). */
-#define SEMG_PRECISION_STEP_TICKS 6400U
-/* ECO: 32000 ticks / 3 amostras = [10667, 10667, 10666] -> 1500.000000 Hz exatos. */
-#define SEMG_ECO_STEP_HI_TICKS 10667U
-#define SEMG_ECO_STEP_LO_TICKS 10666U
+/* Any rate (multiple of 50 Hz): steps of floor/ceil(16 MHz / rate) distributed by a
+ * remainder accumulator, so each 20 ms block is exactly 320000 ticks
+ * (e.g. 1500 Hz -> [10666, 10667, 10667]; 2500 Hz -> 6400). */
+BUILD_ASSERT(SEMG_TIMER_FREQ_HZ % ORC_SEMG_RATE_STEP_HZ == 0);
 /* Keep sEMG block completion 0.25 ms..2.0 ms (4000..32000 ticks @ 16 MHz) ahead of audio. */
 #define SEMG_LEAD_MIN_TICKS 4000U
 #define SEMG_LEAD_MAX_TICKS 32000U
@@ -47,9 +53,11 @@ static const struct device* const timer_dev = DEVICE_DT_GET(DT_ALIAS(semg_timer)
 #define SEMG_MAX_BLOCK_TRIM_TICKS 8
 
 /* Preempts BLE RX (8), LZ4 sender (11), SensorHub (12) and I2C IMU (13) for <5 us jitter. */
-#define SEMG_ADC_STACK_SIZE 1536
+#define SEMG_ADC_STACK_SIZE 2560 /* holds the filter stages; their design uses the FPU */
 #define SEMG_ADC_PRIORITY 5
+#ifdef CONFIG_BT
 BUILD_ASSERT(SEMG_ADC_PRIORITY < CONFIG_BT_RX_PRIO);
+#endif
 
 static K_THREAD_STACK_DEFINE(semg_adc_stack, SEMG_ADC_STACK_SIZE);
 static struct k_thread semg_adc_thread_data;
@@ -60,9 +68,9 @@ static struct {
   bool ready;
   bool armed;
   bool running;
-  bool is_eco;
+  uint16_t rate_hz;
   uint8_t sample_count;
-  uint8_t eco_phase;
+  uint32_t step_rem;
   uint8_t tick_in_block;
   int8_t trim_ticks;
   uint32_t generation;
@@ -71,26 +79,78 @@ static struct {
   uint32_t last_submit_ticks;
 } state;
 
-static int16_t raw_pair[SENSOR_HUB_SEMG_CHANNELS] __aligned(4);
+/* Calibration scan at boot (driver), then a single result per polled conversion. */
+static int16_t raw_buf[SENSOR_HUB_SEMG_CHANNELS] __aligned(4);
 
-static inline int16_t raw12_to_pcm16(int16_t raw)
+/* Stall diagnosis, protected by semg_lock: tells a dead alarm chain from a conversion
+ * that the SAADC never releases. */
+#define SEMG_STALL_LOG_INTERVAL_MS 5000
+static uint32_t alarm_count;
+static uint32_t reads_started;
+static uint32_t reads_done;
+
+/* Diagnostic window (UART test mode); protected by semg_lock. Never alters samples. */
+static struct semg_adc_stats stats_window;
+
+static void stats_reset_locked(void)
 {
-  /* 12-bit single-ended (0..4095 for 0..3.6 V with ADC_GAIN_1_6 + 0.6 V internal ref)
-   * maps bijectively to [-32768, +32752] in Precision PCM16 and [-2048, +2047] in ECO PCM12.
-   */
-  int32_t clamped = CLAMP((int32_t)raw, 0, 4095);
-  return (int16_t)((clamped - 2048) * 16);
+  memset(&stats_window, 0, sizeof(stats_window));
 }
+
+static inline uint16_t sat_inc_u16(uint16_t value)
+{
+  return value == UINT16_MAX ? value : (uint16_t)(value + 1U);
+}
+
+/* Ganho digital sobre a diferenca L - R (A0/P0.04 menos A3/P0.07); padrao 32x (+30 dB).
+ * Ajustavel em tempo real pela configuracao UART (1..1000x). */
+static atomic_t semg_gain = ATOMIC_INIT(32);
+
+/* Requested DK filters, protected by semg_lock; the capture thread redesigns its own
+ * copy when the revision changes, so coefficients are never shared between threads. */
+static struct semg_filter_config filter_config = {
+  .bandpass = true,
+  .notch = true,
+  .low_hz = SEMG_FILTER_DEFAULT_LOW_HZ,
+  .high_hz = SEMG_FILTER_DEFAULT_HIGH_HZ,
+};
+static uint32_t filter_revision = 1U;
+
+/* Requested RMS gate, protected by semg_lock; the window belongs to the capture thread. */
+static struct semg_gate_config gate_config = {
+  .enabled = false,
+  .threshold = SEMG_GATE_DEFAULT_THRESHOLD,
+};
+
+/* Hardware differential (A0 - A3): both wires are sampled at the same instant, and the
+ * analog gain makes the converter's own noise smaller at the input. 14-bit result after
+ * averaging 16 conversions per sample (8 above 1500 Hz); gain 4 with the 0.6 V reference
+ * spans +/-150 mV. */
+#define SEMG_DIFF_RAW_MAX 8191
+#define SEMG_DIFF_RAW_MIN (-8192)
+/* Same input scale as the former 12-bit 0..3.6 V subtraction (16 PCM16 units per 3.6 V / 4096),
+ * so a digital gain still means the same output per millivolt: (0.15 / 8192) / (3.6 / 4096) * 16. */
+#define SEMG_DIFF_PCM16_PER_CODE (1.0f / 3.0f)
+
+/* No internal bias: the electrode GND sets the input level, so both ladders stay bypassed. */
+#define SEMG_INPUT_CONFIG \
+  ((SAADC_CH_CONFIG_RESP_Bypass << SAADC_CH_CONFIG_RESP_Pos) \
+      | (SAADC_CH_CONFIG_RESN_Bypass << SAADC_CH_CONFIG_RESN_Pos) \
+      | (SAADC_CH_CONFIG_REFSEL_Internal << SAADC_CH_CONFIG_REFSEL_Pos))
+/* TACQ 10 us, about 12 us per conversion. */
+#define SEMG_DIFF_CONFIG \
+  (SEMG_INPUT_CONFIG | (SAADC_CH_CONFIG_GAIN_Gain4 << SAADC_CH_CONFIG_GAIN_Pos) \
+      | (SAADC_CH_CONFIG_TACQ_10us << SAADC_CH_CONFIG_TACQ_Pos) \
+      | (SAADC_CH_CONFIG_MODE_Diff << SAADC_CH_CONFIG_MODE_Pos) \
+      | (SAADC_CH_CONFIG_BURST_Enabled << SAADC_CH_CONFIG_BURST_Pos))
+/* Highest rate that averages 16 conversions (about 200 us); faster ones use 8 (about 100 us). */
+#define SEMG_OVERSAMPLE_16X_MAX_HZ 1500U
 
 static uint32_t next_step_ticks_locked(void)
 {
-  uint32_t step;
-  if (state.is_eco) {
-    step = (state.eco_phase == 2U) ? SEMG_ECO_STEP_LO_TICKS : SEMG_ECO_STEP_HI_TICKS;
-    state.eco_phase = (state.eco_phase + 1U) % 3U;
-  } else {
-    step = SEMG_PRECISION_STEP_TICKS;
-  }
+  uint32_t total = SEMG_TIMER_FREQ_HZ + state.step_rem;
+  uint32_t step = total / state.rate_hz;
+  state.step_rem = total % state.rate_hz;
   if (state.tick_in_block == 0U)
     step = (uint32_t)((int32_t)step + (int32_t)state.trim_ticks);
   if (++state.tick_in_block >= state.sample_count)
@@ -108,6 +168,7 @@ static void timer_alarm_cb(const struct device* dev, uint8_t chan_id, uint32_t t
     k_spin_unlock(&semg_lock, key);
     return;
   }
+  ++alarm_count;
   state.next_alarm_ticks += next_step_ticks_locked();
   struct counter_alarm_cfg alarm = {
     .callback = timer_alarm_cb,
@@ -121,25 +182,110 @@ static void timer_alarm_cb(const struct device* dev, uint8_t chan_id, uint32_t t
   k_sem_give(&semg_tick_sem);
 }
 
+/* The averaged conversion takes up to about 200 us. The margin covers preemption by other ISRs while
+ * a failure still costs about one sample period, instead of the several it used to queue. */
+#define SEMG_CONVERSION_TIMEOUT_US 400
+#define SEMG_STOP_TIMEOUT_US 100
+#define SEMG_STUCK_LOG_INTERVAL_MS 5000
+
+static bool saadc_event_wait(nrf_saadc_event_t event, uint32_t timeout_us)
+{
+  uint32_t start = k_cycle_get_32();
+  uint32_t limit = k_us_to_cyc_ceil32(timeout_us) + 1U;
+  while (!nrf_saadc_event_check(NRF_SAADC, event)) {
+    /* Re-check after the deadline: this thread may have been preempted past it. */
+    if (k_cycle_get_32() - start > limit)
+      return nrf_saadc_event_check(NRF_SAADC, event);
+  }
+  return true;
+}
+
+static void semg_select_diff(void)
+{
+  NRF_SAADC->CH[0].CONFIG = SEMG_DIFF_CONFIG;
+  nrf_saadc_channel_input_set(NRF_SAADC, 0U, NRF_SAADC_INPUT_AIN0, NRF_SAADC_INPUT_AIN3);
+  nrf_saadc_resolution_set(NRF_SAADC, NRF_SAADC_RESOLUTION_14BIT);
+  nrf_saadc_oversample_set(NRF_SAADC, NRF_SAADC_OVERSAMPLE_16X);
+}
+
+/* Take the SAADC over from the Zephyr driver, after its setup and calibration read left
+ * the channels, inputs and resolution configured. The driver stops, reconfigures and
+ * re-enables the peripheral before every single read, and some of those starts never
+ * produced a conversion. Here it is configured once and stays enabled.
+ * No other code in this application uses the SAADC. */
+static void semg_take_over_saadc(void)
+{
+  irq_disable(SAADC_IRQn);
+  nrf_saadc_int_set(NRF_SAADC, 0U);
+  /* Leave the two-channel scan of the calibration with a STOP: nRF53 erratum 65 concerns
+   * the change between multiple and single channels. Only channel 0 is used from here on. */
+  nrf_saadc_event_clear(NRF_SAADC, NRF_SAADC_EVENT_STOPPED);
+  nrf_saadc_task_trigger(NRF_SAADC, NRF_SAADC_TASK_STOP);
+  (void)saadc_event_wait(NRF_SAADC_EVENT_STOPPED, SEMG_STOP_TIMEOUT_US);
+  nrf_saadc_disable(NRF_SAADC);
+  for (size_t i = 0; i < SENSOR_HUB_SEMG_CHANNELS; ++i)
+    nrf_saadc_channel_input_set(
+        NRF_SAADC, semg_channels[i].channel_id, NRF_SAADC_INPUT_DISABLED, NRF_SAADC_INPUT_DISABLED);
+  nrf_saadc_buffer_init(NRF_SAADC, raw_buf, 1U);
+  semg_select_diff();
+  nrf_saadc_enable(NRF_SAADC);
+}
+
+/* One polled conversion of the current selection, called only from the capture thread. On a timeout the
+ * peripheral is stopped and re-enabled, and -ETIMEDOUT is returned. */
+static int semg_convert(void)
+{
+  nrf_saadc_event_clear(NRF_SAADC, NRF_SAADC_EVENT_STARTED);
+  nrf_saadc_event_clear(NRF_SAADC, NRF_SAADC_EVENT_END);
+  nrf_saadc_task_trigger(NRF_SAADC, NRF_SAADC_TASK_START);
+  bool started = saadc_event_wait(NRF_SAADC_EVENT_STARTED, SEMG_CONVERSION_TIMEOUT_US);
+  if (started) {
+    nrf_saadc_task_trigger(NRF_SAADC, NRF_SAADC_TASK_SAMPLE);
+    if (saadc_event_wait(NRF_SAADC_EVENT_END, SEMG_CONVERSION_TIMEOUT_US)) {
+      /* The buffer was written by EasyDMA: do not let the compiler reuse old values. */
+      __DMB();
+      return 0;
+    }
+  }
+
+  /* Snapshot before the recovery; shows which step did not finish. */
+  static int64_t next_log;
+  int64_t now = k_uptime_get();
+  if (now >= next_log) {
+    next_log = now + SEMG_STUCK_LOG_INTERVAL_MS;
+    LOG_WRN("SAADC sem resposta a %s: enable=%u status=%u amount=%u", started ? "SAMPLE" : "START",
+        NRF_SAADC->ENABLE, NRF_SAADC->STATUS, NRF_SAADC->RESULT.AMOUNT);
+  }
+  nrf_saadc_event_clear(NRF_SAADC, NRF_SAADC_EVENT_STOPPED);
+  nrf_saadc_task_trigger(NRF_SAADC, NRF_SAADC_TASK_STOP);
+  (void)saadc_event_wait(NRF_SAADC_EVENT_STOPPED, SEMG_STOP_TIMEOUT_US);
+  nrf_saadc_disable(NRF_SAADC);
+  nrf_saadc_enable(NRF_SAADC);
+  return -ETIMEDOUT;
+}
+
 static void semg_adc_thread(void* p1, void* p2, void* p3)
 {
   ARG_UNUSED(p1);
   ARG_UNUSED(p2);
   ARG_UNUSED(p3);
 
-  const uint32_t channel_mask = BIT(semg_channels[0].channel_id) | BIT(semg_channels[1].channel_id);
-  const uint8_t resolution = semg_channels[0].resolution;
   struct sensor_semg_block block;
   uint32_t local_epoch = 0;
   uint32_t first_sample = 0;
   uint8_t sample_idx = 0;
   bool block_corrupted = false;
+  struct semg_filter filter = { 0 };
+  uint32_t local_filter_revision = 0U; /* 0: design before the next sample */
+  static struct semg_gate gate; /* static: its window does not fit the stack budget */
 
   uint32_t blocks_ok = 0;
   uint32_t adc_errors = 0;
   uint32_t overflow_drops = 0;
   int16_t last_ch1 = 0;
   int16_t last_ch2 = 0;
+  float last_input = 0.0f;
+  bool have_input = false; /* a valid sample was seen in this session */
   int64_t next_report = k_uptime_get() + 5000;
 
   while (1) {
@@ -150,7 +296,7 @@ static void semg_adc_thread(void* p1, void* p2, void* p3)
     uint32_t epoch = state.epoch_seq;
     uint32_t generation = state.generation;
     uint8_t sample_count = state.sample_count;
-    bool is_eco = state.is_eco;
+    uint16_t rate_hz = state.rate_hz;
     k_spin_unlock(&semg_lock, key);
 
     if (!running || sample_count == 0U)
@@ -158,38 +304,75 @@ static void semg_adc_thread(void* p1, void* p2, void* p3)
 
     if (epoch != local_epoch) {
       local_epoch = epoch;
+      /* Between conversions: this thread is the only user of the SAADC. */
+      nrf_saadc_oversample_set(NRF_SAADC,
+          rate_hz <= SEMG_OVERSAMPLE_16X_MAX_HZ ? NRF_SAADC_OVERSAMPLE_16X : NRF_SAADC_OVERSAMPLE_8X);
       first_sample = 0;
       sample_idx = 0;
       block_corrupted = false;
       blocks_ok = adc_errors = overflow_drops = 0;
       next_report = k_uptime_get() + 5000;
+      have_input = false;
+      local_filter_revision = 0U; /* new session: new rate and state */
     }
 
-    struct adc_sequence seq = {
-      .channels = channel_mask,
-      .buffer = raw_pair,
-      .buffer_size = sizeof(raw_pair),
-      .resolution = resolution,
-      .oversampling = 0,
-      .calibrate = false,
-    };
+    key = k_spin_lock(&semg_lock);
+    ++reads_started;
+    k_spin_unlock(&semg_lock, key);
 
-    int ret = adc_read(semg_channels[0].dev, &seq);
+    int ret = semg_convert();
 
     key = k_spin_lock(&semg_lock);
+    ++reads_done;
     bool still_valid = state.running && state.epoch_seq == local_epoch;
+    bool redesign = filter_revision != local_filter_revision;
+    bool new_session = local_filter_revision == 0U;
+    struct semg_filter_config wanted = filter_config;
+    struct semg_gate_config gating = gate_config;
+    local_filter_revision = filter_revision;
     k_spin_unlock(&semg_lock, key);
+    if (redesign)
+      semg_filter_design(&filter, &wanted, rate_hz);
+    if (new_session)
+      semg_gate_reset(&gate, rate_hz);
     if (!still_valid)
       continue;
 
     if (ret != 0) {
       block_corrupted = true;
       ++adc_errors;
+      /* The block is discarded, but the filter must keep its time base: a skipped step
+       * shifts the mains phase and rings as a false burst in the following blocks. */
+      if (have_input)
+        (void)semg_filter_step(&filter, last_input);
+      key = k_spin_lock(&semg_lock);
+      stats_window.adc_errors = sat_inc_u16(stats_window.adc_errors);
+      k_spin_unlock(&semg_lock, key);
     } else {
-      last_ch1 = raw12_to_pcm16(raw_pair[0]);
-      last_ch2 = raw12_to_pcm16(raw_pair[1]);
-      block.samples[sample_idx][0] = last_ch1;
+      /* Diferenca A0 - A3 feita no SAADC. Filtra (passa-banda/notch) e so entao aplica o
+       * ganho digital, para que deslocamento e rede de 60 Hz nao consumam a escala.
+       */
+      int16_t raw = raw_buf[0];
+      /* Clipping at the converter is hidden by the filter, so it is counted here. */
+      bool clipped = raw >= SEMG_DIFF_RAW_MAX || raw <= SEMG_DIFF_RAW_MIN;
+      last_input = (float)raw * SEMG_DIFF_PCM16_PER_CODE;
+      have_input = true;
+      float filtered = semg_filter_step(&filter, last_input);
+      float amplified = filtered * (float)atomic_get(&semg_gain);
+      int32_t diff = (int32_t)lroundf(CLAMP(amplified, -1.0e9f, 1.0e9f));
+      last_ch1 = (int16_t)CLAMP(diff, INT16_MIN, INT16_MAX);
+      last_ch2 = 0;
+      block.samples[sample_idx][0] = semg_gate_step(&gate, &gating, last_ch1);
       block.samples[sample_idx][1] = last_ch2;
+
+      key = k_spin_lock(&semg_lock);
+      int32_t magnitude = diff < 0 ? -diff : diff;
+      stats_window.diff_last = last_ch1;
+      stats_window.diff_peak = MAX(stats_window.diff_peak, (uint16_t)MIN(magnitude, (int32_t)INT16_MAX));
+      if (clipped || diff > INT16_MAX || diff < INT16_MIN)
+        stats_window.diff_saturated = sat_inc_u16(stats_window.diff_saturated);
+      stats_window.samples = sat_inc_u16(stats_window.samples);
+      k_spin_unlock(&semg_lock, key);
     }
 
     if (++sample_idx >= sample_count) {
@@ -206,18 +389,21 @@ static void semg_adc_thread(void* p1, void* p2, void* p3)
         state.last_submit_ticks = submit_ticks;
         k_spin_unlock(&semg_lock, key);
         int submit_ret = sensor_hub_submit_semg_block(&block);
-        if (submit_ret == 0)
+        if (submit_ret == 0) {
           ++blocks_ok;
-        else if (submit_ret == -ENOBUFS)
+        } else if (submit_ret == -ENOBUFS) {
           ++overflow_drops;
+          key = k_spin_lock(&semg_lock);
+          stats_window.overflow_drops = sat_inc_u16(stats_window.overflow_drops);
+          k_spin_unlock(&semg_lock, key);
+        }
       }
       block_corrupted = false;
 
       int64_t now = k_uptime_get();
       if (now >= next_report) {
-        LOG_INF("sEMG SAADC real (%s): blocos=%u falhas_adc=%u descartes=%u ch1=%d ch2=%d (PCM12=%d/%d)",
-            is_eco ? "ECO" : "PRECISION", blocks_ok, adc_errors, overflow_drops, last_ch1, last_ch2, last_ch1 / 16,
-            last_ch2 / 16);
+        LOG_INF("sEMG SAADC diferencial L-R (%u Hz, %dx): blocos=%u falhas_adc=%u descartes=%u diff_pcm16=%d",
+            rate_hz, (int)atomic_get(&semg_gain), blocks_ok, adc_errors, overflow_drops, last_ch1);
         blocks_ok = adc_errors = overflow_drops = 0;
         next_report = now + 5000;
       }
@@ -232,7 +418,7 @@ int semg_adc_init(void)
     return -EINVAL;
   }
   if (semg_channels[0].channel_id >= semg_channels[1].channel_id) {
-    /* SAADC scan writes active channels in ascending channel_id order into raw_pair[]. */
+    /* SAADC scan writes active channels in ascending channel_id order into raw_buf[]. */
     LOG_ERR(
         "Ordem invalida de channel_id no SAADC (%u >= %u)", semg_channels[0].channel_id, semg_channels[1].channel_id);
     return -EINVAL;
@@ -259,11 +445,11 @@ int semg_adc_init(void)
     }
   }
 
-  /* Run offset calibration once at boot so runtime reads take ~24 us without stall. */
+  /* Run offset calibration once at boot so runtime reads take ~200 us without stall. */
   struct adc_sequence cal_seq = {
     .channels = BIT(semg_channels[0].channel_id) | BIT(semg_channels[1].channel_id),
-    .buffer = raw_pair,
-    .buffer_size = sizeof(raw_pair),
+    .buffer = raw_buf,
+    .buffer_size = sizeof(raw_buf),
     .resolution = semg_channels[0].resolution,
     .oversampling = 0,
     .calibrate = true,
@@ -273,6 +459,7 @@ int semg_adc_init(void)
     LOG_ERR("Falha na calibracao inicial de offset do SAADC: %d", err);
     return err;
   }
+  semg_take_over_saadc();
 
   err = counter_set_guard_period(timer_dev, counter_get_top_value(timer_dev) / 2U, COUNTER_GUARD_PERIOD_LATE_TO_SET);
   if (err != 0) {
@@ -288,8 +475,8 @@ int semg_adc_init(void)
   state.ready = true;
   k_spin_unlock(&semg_lock, key);
 
-  LOG_INF("sEMG SAADC pronto: CH1=P0.04 (AIN1/A0) + CH2=P0.07 (AIN5/A3), %u-bit, ADC_GAIN_1_6 (0-3.6 V), timer=%s",
-      semg_channels[0].resolution, timer_dev->name);
+  LOG_INF("sEMG SAADC diferencial por hardware pronto: A0/P0.04 (AIN0) - A3/P0.07 (AIN3), 14-bit, ganho 4 (+/-150 mV), media 16x (8x acima de 1500 Hz), timer=%s",
+      timer_dev->name);
   return 0;
 }
 
@@ -315,12 +502,12 @@ void semg_adc_arm(uint32_t generation, const struct orc_profile* profile)
   (void)counter_stop(timer_dev);
   state.running = false;
   state.armed = true;
-  state.is_eco = (profile->id == ORC_PROFILE_ECO);
+  state.rate_hz = profile->semg_rate_hz;
   state.sample_count = profile->semg_samples;
-  state.eco_phase = 0U;
+  state.step_rem = 0U;
   state.tick_in_block = 0U;
-  /* HFCLKAUDIO runs ~2.94 ppm below nominal 48 kHz (+0.94 tick per 20 ms ECO block). */
-  state.trim_ticks = state.is_eco ? 1 : 0;
+  /* HFCLKAUDIO runs ~2.94 ppm below nominal 48 kHz (+0.94 tick per 20 ms block). */
+  state.trim_ticks = 1;
   state.generation = generation;
   ++state.epoch_seq;
   k_spin_unlock(&semg_lock, key);
@@ -367,6 +554,83 @@ void semg_adc_notify_audio_epoch(uint32_t generation)
 
   /* Sample 0 coincides with post-warmup microphone sample 0. */
   k_sem_give(&semg_tick_sem);
+}
+
+void semg_adc_set_gain(uint16_t gain)
+{
+  atomic_set(&semg_gain, (atomic_val_t)CLAMP(gain, 1U, 1000U));
+}
+
+uint16_t semg_adc_get_gain(void)
+{
+  return (uint16_t)atomic_get(&semg_gain);
+}
+
+int semg_adc_set_filter(const struct semg_filter_config* config)
+{
+  int err = semg_filter_validate(config);
+  if (err)
+    return err;
+  k_spinlock_key_t key = k_spin_lock(&semg_lock);
+  filter_config = *config;
+  if (++filter_revision == 0U)
+    filter_revision = 1U;
+  k_spin_unlock(&semg_lock, key);
+  LOG_INF("Filtros sEMG no DK: passa-banda %s %u-%u Hz, notches 60-540 Hz %s", config->bandpass ? "ON" : "OFF",
+      config->low_hz, config->high_hz, config->notch ? "ON" : "OFF");
+  return 0;
+}
+
+void semg_adc_get_filter(struct semg_filter_config* out)
+{
+  if (!out)
+    return;
+  k_spinlock_key_t key = k_spin_lock(&semg_lock);
+  *out = filter_config;
+  k_spin_unlock(&semg_lock, key);
+}
+
+int semg_adc_set_gate(const struct semg_gate_config* config)
+{
+  int err = semg_gate_validate(config);
+  if (err)
+    return err;
+  k_spinlock_key_t key = k_spin_lock(&semg_lock);
+  gate_config = *config;
+  k_spin_unlock(&semg_lock, key);
+  LOG_INF("Gate sEMG no DK: %s, limiar RMS %u (PCM16)", config->enabled ? "ON" : "OFF", config->threshold);
+  return 0;
+}
+
+void semg_adc_get_gate(struct semg_gate_config* out)
+{
+  if (!out)
+    return;
+  k_spinlock_key_t key = k_spin_lock(&semg_lock);
+  *out = gate_config;
+  k_spin_unlock(&semg_lock, key);
+}
+
+void semg_adc_stats_take(struct semg_adc_stats* out)
+{
+  if (!out)
+    return;
+  k_spinlock_key_t key = k_spin_lock(&semg_lock);
+  *out = stats_window;
+  out->ready = state.ready;
+  out->running = state.running;
+  stats_reset_locked();
+  uint32_t alarms = alarm_count;
+  uint32_t started = reads_started;
+  uint32_t done = reads_done;
+  k_spin_unlock(&semg_lock, key);
+
+  /* Counters run since boot: compare consecutive lines to see which one stopped. */
+  static int64_t next_stall_log;
+  if (out->running && out->samples == 0U && k_uptime_get() >= next_stall_log) {
+    next_stall_log = k_uptime_get() + SEMG_STALL_LOG_INTERVAL_MS;
+    LOG_WRN("sEMG sem amostras com timer armado: alarmes=%u leituras=%u concluidas=%u", alarms, started, done);
+  }
 }
 
 void semg_adc_on_block_consumed(bool waited_for_semg)
