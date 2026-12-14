@@ -28,6 +28,17 @@
 
 #define CS47L63_SOFT_RESET_VAL 0x5A000000
 
+/* AMM-3738-B-R on LINE TIP / IN2LP. Use +20 dB PGA gain (adjustable 0..29 dB via VOL+/VOL-); check level on the real signal.
+ * DS1249F2 Table 4-3: PGA codes 0x40..0x5D = 0..29 dB in 1 dB steps.
+ * Digital volume remains 0 dB (0x80); MUTE remains clear.
+ */
+#define LINE_MIC_ANALOG_GAIN_DB 20U
+#if LINE_MIC_ANALOG_GAIN_DB > 29U
+#error "LINE_MIC_ANALOG_GAIN_DB must be between 0 and 29 dB"
+#endif
+#define LINE_MIC_CONTROL2                                                                                              \
+  ((0x80U << CS47L63_IN2L_VOL_SHIFT) | ((0x40U + LINE_MIC_ANALOG_GAIN_DB) << CS47L63_IN2L_PGA_VOL_SHIFT))
+
 /* clang-format off */
 /* Set up clocks */
 const uint32_t clock_configuration[][2] = {
@@ -77,28 +88,52 @@ const uint32_t pdm_mic_enable_configure[][2] = {
   { CS47L63_ASP1TX2_INPUT1, 0x800011 },
 };
 
-/* Set up input */
-const uint32_t line_in_enable[][2] = {
-  /* Select LINE-IN as analog input */
-  { CS47L63_INPUT2_CONTROL1, 0x50020 },
+/* Set up Headset Microphone (Analog IN1) */
+const uint32_t analog_headset_enable[][2] = {
+  /* Set MICBIASes for electret headset microphone */
+  { CS47L63_LDO2_CTRL1, 0x0005 },
+  { CS47L63_MICBIAS_CTRL1, 0x00EC },
+  { CS47L63_MICBIAS_CTRL5, 0x0272 },
 
-  /* Set IN2L and IN2R to single-ended */
-  { CS47L63_IN2L_CONTROL1, 0x10000000 },
-  { CS47L63_IN2R_CONTROL1, 0x10000000 },
+  /* Select IN1L as analog input (not PDM) */
+  { CS47L63_INPUT1_CONTROL1, 0x50020 },
 
-  /* Un-mute and set gain to 0dB */
-  { CS47L63_IN2L_CONTROL2, 0x800080 },
-  { CS47L63_IN2R_CONTROL2, 0x800080 },
+  /* Set IN1L to single-ended */
+  { CS47L63_IN1L_CONTROL1, 0x10000000 },
 
-  /* Enable IN2L and IN2R */
+  /* Un-mute and set higher gain (+20dB approx) */
+  { CS47L63_IN1L_CONTROL2, 0x8000A8 },
+
+  /* Enable IN1L */
   { CS47L63_INPUT_CONTROL, 0x000F },
 
   /* Volume Update */
   { CS47L63_INPUT_CONTROL3, 0x20000000 },
 
-  /* Route IN2L and IN2R to I2S */
+  /* Route IN1L to I2S (ASP1 TX1) */
+  { CS47L63_ASP1TX1_INPUT1, 0x800010 },
+  { CS47L63_ASP1TX2_INPUT1, 0x800010 }, /* Duplica mono pro direito */
+};
+
+/* External analog MEMS: OUT -> LINE TIP, VDD supplied externally.
+ * The board AC-couples LINE TIP to IN2LP. No MICBIAS is needed here.
+ */
+const uint32_t line_in_enable[][2] = {
+  /* Configure while disabled: analog, high performance, no PDM clock. */
+  { CS47L63_INPUT_CONTROL, 0x0000 },
+  { CS47L63_INPUT2_CONTROL1, 0x00050000 },
+
+  /* Single-ended IN2LP; ADC uses SAMPLE_RATE1 (48 kHz). */
+  { CS47L63_IN2L_CONTROL1, 0x10000000 },
+  { CS47L63_IN2L_CONTROL2, LINE_MIC_CONTROL2 }, /* +20 dB: 0x008000A8 */
+  { CS47L63_INPUT_CONTROL3, CS47L63_IN_VU_MASK },
+
+  /* Only IN2L enabled; unused inputs remain disabled/muted after reset. */
+  { CS47L63_INPUT_CONTROL, CS47L63_IN2L_EN },
+
+  /* Duplicate mono IN2L into both I2S slots. Capture consumes the left. */
   { CS47L63_ASP1TX1_INPUT1, 0x800012 },
-  { CS47L63_ASP1TX2_INPUT1, 0x800013 },
+  { CS47L63_ASP1TX2_INPUT1, 0x800012 },
 };
 
 /* Set up output */

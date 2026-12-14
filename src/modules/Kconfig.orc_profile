@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: LicenseRef-Nordic-5-Clause
+config ORC_MULTIMODE
+    bool "Include ECO and Precision acquisition profiles"
+    default n
+    help
+      Build both profiles into cpuapp. Boot in ECO; BLE control selects the
+      profile while streaming is stopped. Without this option only ECO is
+      accepted. The network core uses the same controller for both profiles.

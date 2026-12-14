@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: LicenseRef-Nordic-5-Clause
+
+menuconfig ORC_SEMG_SIMULATION
+	bool "Generate synthetic sEMG on the DK for BLE testing"
+	default n
+	help
+	  Replace the future sEMG ADC source with two synthetic signed 16-bit
+	  channels using the selected profile: ECO 1500 samples/s (packed PCM12),
+	  Precision 2500 samples/s (PCM16). The real microphone clocks each
+	  20 ms ECO or 10 ms Precision packet. Uses FIFO, optional LZ4 and real BLE.
+	  Disable this option before connecting a real sEMG acquisition driver.
+
+if ORC_SEMG_SIMULATION
+
+config ORC_SEMG_SIMULATION_MODE
+	int "sEMG test: 1=tones, 2=contraction bursts, 3=stress noise"
+	range 1 3
+	default 2
+	help
+	  1: 100 Hz and 150 Hz reference sine waves.
+	  2: alternating synthetic contraction bursts with tones and noise.
+	  3: deterministic full-scale pseudorandom PCM16, difficult to compress.
+	  These are test signals, not measured or physiological reference data.
+
+endif

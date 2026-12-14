@@ -4,7 +4,7 @@ find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 
 project(tiresias-sensor-hub)
 
-target_sources(app PRIVATE src/main.c)
+target_sources(app PRIVATE src/main.c src/lib/lz4.c)
 
 zephyr_library_include_directories(
     include
@@ -13,6 +13,7 @@ zephyr_library_include_directories(
     src/drivers
     src/utils
     src/utils/macros
+    src/lib
     ${ZEPHYR_BASE}/../modules/hal/cirrus-logic
     ${ZEPHYR_BASE}/../modules/hal/cirrus-logic/cs47l63
     ${ZEPHYR_BASE}/../modules/hal/cirrus-logic/cs47l63/config

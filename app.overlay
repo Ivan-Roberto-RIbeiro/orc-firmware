@@ -1,12 +1,12 @@
 /*
  * DeviceTree Overlay para o projeto Tiresias (nRF5340 Audio DK)
  * Configuracao:
- * - I2C1: IMU BMI270 (Endereco 0x68) com IRQ no pino P1.14 para Pitch/Roll a 50 Hz
- * - SAADC: 4 canais para amostragem a 2.500 Hz (2.5 kHz):
- *     - Canal 0: EMG 1 (AD8232 #1)              -> AIN1 (P0.04)
- *     - Canal 1: EMG 2 (AD8232 #2)              -> AIN2 (P0.05)
- *     - Canal 2: Mic 1 (Conector P2 Line-In)    -> AIN4 (P0.06)
- *     - Canal 3: Mic 2 (Microfone Embutido)     -> AIN5 (P0.07)
+ * - I2C1: IMU BMI270 (Endereco 0x68) com IRQ no pino P1.14 para Pitch/Roll/Yaw a 50 Hz
+ * - I2S0 + CS47L63: microfone analogico externo AMM-3738-B-R em LINE TIP/IN2L
+ * - SAADC + TIMER0 (16 MHz): dois sEMGs fisicos (ECO 1500 Hz / Precision 2500 Hz):
+ *     - Canal 0 (sEMG 1): P0.04 (AIN0, conector A0)
+ *     - Canal 1 (sEMG 2): P0.07 (AIN3, conector A3; pwm0/pwmleds desabilitados)
+ *     - P0.05 (Botao 5 / Zero IMU) e P0.06 (Botao 4 / Gate) permanecem livres
  */
 
 #include <zephyr/dt-bindings/adc/nrf-saadc.h>
@@ -19,11 +19,35 @@
 	aliases {
 		imu-dev = &bmi270;
 		adc-dev = &adc;
+		semg-timer = &timer0;
+	};
+
+	zephyr,user {
+		io-channels = <&adc 0>, <&adc 1>;
+	};
+
+	pwmleds {
+		status = "disabled";
 	};
 };
 
+/* Evita que o driver voltage-divider do DK reconfigure o canal 0 do SAADC no boot. */
+&board_id {
+	status = "disabled";
+};
+
+/* Libera P0.07 (PWM_OUT0 do LED RGB1 no DK) para leitura analogica de alta impedancia (AIN3). */
+&pwm0 {
+	status = "disabled";
+};
+
+/* Timer de hardware de 32 bits a 16 MHz para amostragem sEMG exata (1500 Hz / 2500 Hz). */
+&timer0 {
+	status = "okay";
+};
+
 /* -------------------------------------------------------------------------
- * Barramento I2C1 - Conexao do IMU Bosch BMI270 (Fast Mode 400 kHz)
+ * Barramento I2C1 - Conexao do IMU Bosch BMI270 (Standard Mode 100 kHz)
  * Pinos SDA e SCL: Padrao da nRF5340 Audio DK (P1.02 e P1.03)
  * Pino de Interrupcao IRQ (INT1): P1.14
  * ------------------------------------------------------------------------- */
@@ -35,65 +59,44 @@
 	bmi270: bmi270@68 {
 		compatible = "bosch,bmi270";
 		reg = <0x68>;
-		/* Declaramos o P1.14 duas vezes para cobrir o INT1 e o INT2 */
-		irq-gpios = <&gpio1 14 GPIO_ACTIVE_HIGH>,
-					<&gpio1 14 GPIO_ACTIVE_HIGH>;
+		/* INT1 fisico em P1.14; polling a 50 Hz nao exige IRQ. */
+		irq-gpios = <&gpio1 14 GPIO_ACTIVE_HIGH>;
 		status = "okay";
 	};
 };
 
 /* -------------------------------------------------------------------------
- * SAADC - 4 Canais Analogicos (2x EMG + 2x Microfones)
+ * SAADC - Captura real de 2 canais sEMG (ECO 2x1500 Hz / Precision 2x2500 Hz)
  * Resolucao: 12-bit com referencia interna (0.6V) e ganho 1/6 (Escala 0-3.6V)
- * Mapeamento nRF5340 Audio DK:
- * - P0.04 = AIN1
- * - P0.05 = AIN2
- * - P0.06 = AIN4
- * - P0.07 = AIN5
+ * Mapeamento livre de conflito com Botoes 4 (P0.06) e 5 (P0.05):
+ * - Canal 0 (sEMG 1): P0.04 = AIN0 (conector A0)
+ * - Canal 1 (sEMG 2): P0.07 = AIN3 (conector A3)
  * ------------------------------------------------------------------------- */
 &adc {
 	status = "okay";
 	#address-cells = <1>;
 	#size-cells = <0>;
 
-	/* Canal 0: EMG 1 (AD8232 #1) -> P0.04 (AIN1) */
+	/* Canal 0: sEMG 1 -> P0.04 (AIN0 / A0) */
 	channel@0 {
 		reg = <0>;
 		zephyr,gain = "ADC_GAIN_1_6";
 		zephyr,reference = "ADC_REF_INTERNAL";
 		zephyr,acquisition-time = <ADC_ACQ_TIME_DEFAULT>;
-		zephyr,input-positive = <NRF_SAADC_AIN1>; /* P0.04 */
+		zephyr,input-positive = <NRF_SAADC_AIN0>; /* P0.04 */
 		zephyr,resolution = <12>;
+		zephyr,oversampling = <0>;
 	};
 
-	/* Canal 1: EMG 2 (AD8232 #2) -> P0.05 (AIN2) */
+	/* Canal 1: sEMG 2 -> P0.07 (AIN3 / A3) */
 	channel@1 {
 		reg = <1>;
 		zephyr,gain = "ADC_GAIN_1_6";
 		zephyr,reference = "ADC_REF_INTERNAL";
 		zephyr,acquisition-time = <ADC_ACQ_TIME_DEFAULT>;
-		zephyr,input-positive = <NRF_SAADC_AIN2>; /* P0.05 */
+		zephyr,input-positive = <NRF_SAADC_AIN3>; /* P0.07 */
 		zephyr,resolution = <12>;
-	};
-
-	/* Canal 2: Mic 1 (Conector P2 Line-In / Audio PC) -> P0.06 (AIN4) */
-	channel@2 {
-		reg = <2>;
-		zephyr,gain = "ADC_GAIN_1_6";
-		zephyr,reference = "ADC_REF_INTERNAL";
-		zephyr,acquisition-time = <ADC_ACQ_TIME_DEFAULT>;
-		zephyr,input-positive = <NRF_SAADC_AIN4>; /* P0.06 */
-		zephyr,resolution = <12>;
-	};
-
-	/* Canal 3: Mic 2 (Microfone Embutido / On-board MEMS Mic) -> P0.07 (AIN5) */
-	channel@3 {
-		reg = <3>;
-		zephyr,gain = "ADC_GAIN_1_6";
-		zephyr,reference = "ADC_REF_INTERNAL";
-		zephyr,acquisition-time = <ADC_ACQ_TIME_DEFAULT>;
-		zephyr,input-positive = <NRF_SAADC_AIN5>; /* P0.07 */
-		zephyr,resolution = <12>;
+		zephyr,oversampling = <0>;
 	};
 };
 
