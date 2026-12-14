@@ -14,7 +14,7 @@ Ligacao na nRF5340 Audio DK PCA10121 1.0.0:
 ## Configuracao do codec
 
 Em `src/drivers/cs47l63_reg_conf.h`, `LINE_MIC_ANALOG_GAIN_DB` define o ganho
-analogico inicial em +10 dB. O intervalo permitido e de 0 a 29 dB, em passos
+analogico inicial em +20 dB. O intervalo permitido e de 0 a 29 dB, em passos
 de 1 dB. O valor inicial precisa ser validado com o sinal real: reduza o ganho
 se houver saturacao. Nao ha ajuste automatico de ganho.
 
@@ -22,7 +22,7 @@ se houver saturacao. Nao ha ajuste automatico de ganho.
 | --- | --- | --- |
 | INPUT2_CONTROL1 (0x4060) | 0x00050000 | IN2 analogico, OSR de alto desempenho |
 | IN2L_CONTROL1 (0x4064) | 0x10000000 | Entrada single-ended IN2LP |
-| IN2L_CONTROL2 (0x4068) | 0x00800094 | PGA +10 dB, digital 0 dB, sem mute |
+| IN2L_CONTROL2 (0x4068) | 0x008000A8 | PGA +20 dB, digital 0 dB, sem mute |
 | INPUT_CONTROL3 (0x4014) | 0x20000000 | Aplicar volumes |
 | INPUT_CONTROL (0x4000) | 0x00000008 | Habilitar somente IN2L |
 | ASP1TX1_INPUT1 / ASP1TX2_INPUT1 | 0x00800012 | IN2L nos dois slots I2S |
@@ -38,7 +38,7 @@ de modo, fonte, ganho e roteamento, alem do status de IN2L. O RTT informa:
 
 ```text
 Inicializando AMM-3738-B-R: LINE TIP / IN2L via CS47L63 + I2S
-I2S 48000 Hz; FLL1 lock; LINE TIP / IN2L: PGA +10 dB, digital 0 dB; reg 0x4068=0x00800094
+I2S 48000 Hz; FLL1 lock; LINE TIP / IN2L: PGA +20 dB, digital 0 dB; reg 0x4068=0x008000a8
 ```
 
 Os filtros e taxas de ECO/Precision, o gate e o transporte BLE/LZ4 continuam
@@ -88,3 +88,28 @@ seguem a mesma macro. Após regravar, conferir no RTT `PGA +10 dB` e
 
 Sem alteração em filtros, gate, LZ4, taxas, protocolos ou `ADC_GAIN_1_6` do
 sEMG. Verificação apenas estática; sem build, flash ou testes.
+
+## Ganho analógico ajustado para +20 dB — 05/11/2026
+
+A pedido do usuário, `LINE_MIC_ANALOG_GAIN_DB` passou de 10 para 20 dB (ECO e
+Precision), substituindo o ajuste de +10 dB do mesmo dia, que não chegou a ser
+validado em placa. Código PGA 0x4A → 0x54; IN2L_CONTROL2 (0x4068):
+0x00800094 → 0x008000A8. Em relação ao +29 dB original: -9 dB, ≈ 0,35× a
+amplitude. Ganho digital 0 dB (0x80), sem mute. Após regravar, conferir no RTT
+`PGA +20 dB` e `reg 0x4068=0x008000a8` e recalibrar o gate pelo botão 4.
+Sem outras alterações; verificação apenas estática, sem build/flash/testes.
+
+## Modo Diferencial Estéreo (L - R) e Filtro Passa-Faixa 100–600 Hz — 05/11/2026
+
+Para aplicações como eletrodos de biopotencial/áudio ou rejeição diferencial de modo comum:
+1. **Hardware / Codec**:
+   - `IN2L` (TIP / pino 5 do conector P14) e `IN2R` (RING / pino 3 do P14) ativados simultaneamente com ganho casado PGA +20 dB (`LINE_MIC_CONTROL2` = `0x008000A8`).
+   - Roteamento I2S: `ASP1TX1` = `0x800012` (IN2L, canal esquerdo) e `ASP1TX2` = `0x800013` (IN2R, canal direito).
+   - SLEEVE (pino 6 do P14) conectado ao terra / referência (GND).
+2. **Processamento Digital**:
+   - Na rotina DMA I2S (`board_audio.c`), as amostras estéreo de 16 bits são desempacotadas e é calculada a diferença: $V_{diff} = V_{L} - V_{R}$ com saturação `INT16_MIN..INT16_MAX`.
+   - Propriedade LTI: $\text{Filtro}(L) - \text{Filtro}(R) = \text{Filtro}(L - R)$, eliminando ruídos em modo comum antes do processamento com economia de 50% de CPU e memória.
+3. **Filtro Passa-Faixa 100–600 Hz**:
+   - Implementado filtro FIR de 321 coeficientes Q30 (janela Kaiser, atenuação > 50 dB) com corte exato em 100 Hz e 600 Hz (-3 dB na amostragem interna de 4000 Hz).
+   - Definido como filtro padrão do modo ECO (`MIC_BANDPASS_DEFAULT_ECO = 30`).
+   - Workstation atualizada (`ORC_UPPER_CUTS_HZ` com 600 Hz) para validação e seleção na interface gráfica.

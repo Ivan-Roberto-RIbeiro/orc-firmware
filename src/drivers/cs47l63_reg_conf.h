@@ -28,11 +28,11 @@
 
 #define CS47L63_SOFT_RESET_VAL 0x5A000000
 
-/* AMM-3738-B-R on LINE TIP / IN2LP. Use +10 dB PGA gain (reduced from +29 dB); check level on the real signal.
+/* AMM-3738-B-R on LINE TIP / IN2LP. Use +20 dB PGA gain (adjustable 0..29 dB via VOL+/VOL-); check level on the real signal.
  * DS1249F2 Table 4-3: PGA codes 0x40..0x5D = 0..29 dB in 1 dB steps.
  * Digital volume remains 0 dB (0x80); MUTE remains clear.
  */
-#define LINE_MIC_ANALOG_GAIN_DB 10U
+#define LINE_MIC_ANALOG_GAIN_DB 20U
 #if LINE_MIC_ANALOG_GAIN_DB > 29U
 #error "LINE_MIC_ANALOG_GAIN_DB must be between 0 and 29 dB"
 #endif
@@ -125,7 +125,7 @@ const uint32_t line_in_enable[][2] = {
 
   /* Single-ended IN2LP; ADC uses SAMPLE_RATE1 (48 kHz). */
   { CS47L63_IN2L_CONTROL1, 0x10000000 },
-  { CS47L63_IN2L_CONTROL2, LINE_MIC_CONTROL2 }, /* +10 dB: 0x00800094 */
+  { CS47L63_IN2L_CONTROL2, LINE_MIC_CONTROL2 }, /* +20 dB: 0x008000A8 */
   { CS47L63_INPUT_CONTROL3, CS47L63_IN_VU_MASK },
 
   /* Only IN2L enabled; unused inputs remain disabled/muted after reset. */

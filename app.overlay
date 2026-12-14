@@ -4,8 +4,8 @@
  * - I2C1: IMU BMI270 (Endereco 0x68) com IRQ no pino P1.14 para Pitch/Roll/Yaw a 50 Hz
  * - I2S0 + CS47L63: microfone analogico externo AMM-3738-B-R em LINE TIP/IN2L
  * - SAADC + TIMER0 (16 MHz): dois sEMGs fisicos (ECO 1500 Hz / Precision 2500 Hz):
- *     - Canal 0 (sEMG 1): P0.04 (AIN1, conector A0)
- *     - Canal 1 (sEMG 2): P0.07 (AIN5, conector A3; pwm0/pwmleds desabilitados)
+ *     - Canal 0 (sEMG 1): P0.04 (AIN0, conector A0)
+ *     - Canal 1 (sEMG 2): P0.07 (AIN3, conector A3; pwm0/pwmleds desabilitados)
  *     - P0.05 (Botao 5 / Zero IMU) e P0.06 (Botao 4 / Gate) permanecem livres
  */
 
@@ -36,7 +36,7 @@
 	status = "disabled";
 };
 
-/* Libera P0.07 (PWM_OUT0 do LED RGB1 no DK) para leitura analogica de alta impedancia (AIN5). */
+/* Libera P0.07 (PWM_OUT0 do LED RGB1 no DK) para leitura analogica de alta impedancia (AIN3). */
 &pwm0 {
 	status = "disabled";
 };
@@ -69,32 +69,32 @@
  * SAADC - Captura real de 2 canais sEMG (ECO 2x1500 Hz / Precision 2x2500 Hz)
  * Resolucao: 12-bit com referencia interna (0.6V) e ganho 1/6 (Escala 0-3.6V)
  * Mapeamento livre de conflito com Botoes 4 (P0.06) e 5 (P0.05):
- * - Canal 0 (sEMG 1): P0.04 = AIN1 (conector A0)
- * - Canal 1 (sEMG 2): P0.07 = AIN5 (conector A3)
+ * - Canal 0 (sEMG 1): P0.04 = AIN0 (conector A0)
+ * - Canal 1 (sEMG 2): P0.07 = AIN3 (conector A3)
  * ------------------------------------------------------------------------- */
 &adc {
 	status = "okay";
 	#address-cells = <1>;
 	#size-cells = <0>;
 
-	/* Canal 0: sEMG 1 -> P0.04 (AIN1 / A0) */
+	/* Canal 0: sEMG 1 -> P0.04 (AIN0 / A0) */
 	channel@0 {
 		reg = <0>;
 		zephyr,gain = "ADC_GAIN_1_6";
 		zephyr,reference = "ADC_REF_INTERNAL";
 		zephyr,acquisition-time = <ADC_ACQ_TIME_DEFAULT>;
-		zephyr,input-positive = <NRF_SAADC_AIN1>; /* P0.04 */
+		zephyr,input-positive = <NRF_SAADC_AIN0>; /* P0.04 */
 		zephyr,resolution = <12>;
 		zephyr,oversampling = <0>;
 	};
 
-	/* Canal 1: sEMG 2 -> P0.07 (AIN5 / A3) */
+	/* Canal 1: sEMG 2 -> P0.07 (AIN3 / A3) */
 	channel@1 {
 		reg = <1>;
 		zephyr,gain = "ADC_GAIN_1_6";
 		zephyr,reference = "ADC_REF_INTERNAL";
 		zephyr,acquisition-time = <ADC_ACQ_TIME_DEFAULT>;
-		zephyr,input-positive = <NRF_SAADC_AIN5>; /* P0.07 */
+		zephyr,input-positive = <NRF_SAADC_AIN3>; /* P0.07 */
 		zephyr,resolution = <12>;
 		zephyr,oversampling = <0>;
 	};

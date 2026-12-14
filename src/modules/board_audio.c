@@ -31,6 +31,7 @@ LOG_MODULE_REGISTER(board_audio, CONFIG_LOG_DEFAULT_LEVEL);
 #define AUDIO_START_TIMEOUT_MS 100
 
 static cs47l63_t cs47l63_driver;
+static uint8_t current_pga_gain_db = LINE_MIC_ANALOG_GAIN_DB;
 static atomic_t audio_ready;
 static atomic_t latest_mic_sample;
 static atomic_t rx_blocks;
@@ -218,7 +219,7 @@ static void i2s_handler(nrfx_i2s_buffers_t const* released, uint32_t status)
     bool nonzero = false;
     apply_capture_request();
 
-    /* LINE TIP / IN2L is routed to the left I2S slot. */
+    /* LINE IN Single-Ended Microphone on TIP (Left / IN2L) */
     for (size_t i = 0; i < I2S_BUFFER_SIZE; ++i) {
       int16_t sample = (int16_t)(next[i] & 0xFFFF);
       nonzero |= sample != 0;
@@ -409,10 +410,10 @@ int board_audio_init(void)
   atomic_clear(&dropped_audio_blocks);
   atomic_set(&audio_ready, 1);
   LOG_INF("Microfone: 3 notches 60/120/180 Hz, largura 6 Hz; ECO e Precision");
-  LOG_INF("ECO microfone: FIR passa-banda 200-940 Hz (-3 dB), PCM mono 2000 Hz; bloco 20 ms");
-  LOG_INF("I2S 48000 Hz; FLL1 lock; LINE TIP / IN2L: PGA +%u dB, digital 0 dB; reg 0x4068=0x%08x",
+  LOG_INF("ECO microfone: FIR passa-banda 100-600 Hz (-3 dB), PCM mono 2000 Hz; bloco 20 ms");
+  LOG_INF("I2S 48000 Hz; FLL1 lock; LINE TIP / IN2L: PGA +%u dB (VOL+/VOL-), digital 0 dB; reg 0x4068=0x%08x",
       LINE_MIC_ANALOG_GAIN_DB, LINE_MIC_CONTROL2);
-  LOG_INF("RX: %d blocos, %d com amostras IN2L nao nulas", (int)atomic_get(&rx_blocks),
+  LOG_INF("RX: %d blocos, %d com amostras nao nulas", (int)atomic_get(&rx_blocks),
       (int)atomic_get(&rx_nonzero_blocks));
   return 0;
 
@@ -513,4 +514,36 @@ int board_audio_read_block(int16_t samples[BOARD_AUDIO_BLOCK_SAMPLES], k_timeout
   if (!ret)
     memcpy(samples, block.samples, sizeof(block.samples));
   return ret;
+}
+
+uint8_t board_audio_get_pga_gain(void)
+{
+  return current_pga_gain_db;
+}
+
+int board_audio_set_pga_gain(uint8_t gain_db)
+{
+  if (!board_audio_is_ready()) {
+    return -EAGAIN;
+  }
+  if (gain_db > 29U) {
+    gain_db = 29U;
+  }
+  current_pga_gain_db = gain_db;
+
+  uint32_t pga_code = 0x40U + current_pga_gain_db;
+  uint32_t reg_val = (0x80U << CS47L63_IN2L_VOL_SHIFT) | (pga_code << CS47L63_IN2L_PGA_VOL_SHIFT);
+
+  cs47l63_write_reg(&cs47l63_driver, CS47L63_IN2L_CONTROL2, reg_val);
+  cs47l63_write_reg(&cs47l63_driver, CS47L63_INPUT_CONTROL3, CS47L63_IN_VU_MASK);
+
+  LOG_INF("Ganho PGA ajustado: +%u dB (codigo 0x%02x, reg 0x4068=0x%08x)", current_pga_gain_db, pga_code, reg_val);
+  return 0;
+}
+
+int board_audio_pga_gain_adjust(int8_t delta_db)
+{
+  int new_gain = (int)current_pga_gain_db + delta_db;
+  new_gain = CLAMP(new_gain, 0, 29);
+  return board_audio_set_pga_gain((uint8_t)new_gain);
 }

@@ -194,7 +194,14 @@ int sensor_hub_init(void)
      */
     uint8_t chip_id = 0;
     int probe = i2c_is_ready_dt(&bmi270_bus) ? i2c_reg_read_byte_dt(&bmi270_bus, 0x00, &chip_id) : -ENODEV;
-    LOG_WRN("BMI270 CHIP_ID: ret=%d id=0x%02x esperado=0x24; IMU indisponivel", probe, chip_id);
+    LOG_WRN("BMI270 CHIP_ID (0x%02x): ret=%d id=0x%02x esperado=0x24; IMU indisponivel", bmi270_bus.addr, probe, chip_id);
+    if (probe != 0 && i2c_is_ready_dt(&bmi270_bus)) {
+      uint8_t alt_addr = bmi270_bus.addr ^ 0x01U;
+      uint8_t alt_id = 0;
+      if (i2c_reg_read_byte(bmi270_bus.bus, alt_addr, 0x00, &alt_id) == 0) {
+        LOG_WRN("IMU respondeu no endereco alternativo 0x%02x (CHIP_ID=0x%02x)!", alt_addr, alt_id);
+      }
+    }
   } else {
     LOG_INF("IMU REAL Bosch BMI270 detectado e pronto.");
 
@@ -470,7 +477,7 @@ int sensor_hub_start(void)
 #ifdef CONFIG_ORC_SEMG_SIMULATION
   LOG_WRN("START com sEMG SIMULADO: %s; LZ4 + BLE reais", semg_sim_mode_name());
 #else
-  LOG_INF("START com sEMG SAADC real (%s): P0.04 (AIN1/A0) + P0.07 (AIN5/A3)",
+  LOG_INF("START com sEMG SAADC real (%s): P0.04 (AIN0/A0) + P0.07 (AIN3/A3)",
       semg_adc_is_ready() ? "ativo" : "indisponivel");
 #endif
   return 0;

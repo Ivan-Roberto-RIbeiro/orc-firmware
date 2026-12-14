@@ -73,6 +73,9 @@ static struct {
 
 static int16_t raw_pair[SENSOR_HUB_SEMG_CHANNELS] __aligned(4);
 
+/* Ganho digital de +40 dB (100x linear) sobre a diferenca L - R (A0/P0.04 menos A3/P0.07). */
+#define SEMG_DIGITAL_GAIN_FACTOR 100
+
 static inline int16_t raw12_to_pcm16(int16_t raw)
 {
   /* 12-bit single-ended (0..4095 for 0..3.6 V with ADC_GAIN_1_6 + 0.6 V internal ref)
@@ -186,8 +189,14 @@ static void semg_adc_thread(void* p1, void* p2, void* p3)
       block_corrupted = true;
       ++adc_errors;
     } else {
-      last_ch1 = raw12_to_pcm16(raw_pair[0]);
-      last_ch2 = raw12_to_pcm16(raw_pair[1]);
+      /* sEMG de 3 fios: Fio L em P0.04 (AIN0/A0), Fio R em P0.07 (AIN3/A3) e GND.
+       * Subtrai (L - R) e amplifica digitalmente em 100x (+40 dB) com saturacao CLAMP.
+       */
+      int16_t sample_l = raw12_to_pcm16(raw_pair[0]);
+      int16_t sample_r = raw12_to_pcm16(raw_pair[1]);
+      int32_t diff = ((int32_t)sample_l - (int32_t)sample_r) * SEMG_DIGITAL_GAIN_FACTOR;
+      last_ch1 = (int16_t)CLAMP(diff, INT16_MIN, INT16_MAX);
+      last_ch2 = 0;
       block.samples[sample_idx][0] = last_ch1;
       block.samples[sample_idx][1] = last_ch2;
     }
@@ -215,9 +224,8 @@ static void semg_adc_thread(void* p1, void* p2, void* p3)
 
       int64_t now = k_uptime_get();
       if (now >= next_report) {
-        LOG_INF("sEMG SAADC real (%s): blocos=%u falhas_adc=%u descartes=%u ch1=%d ch2=%d (PCM12=%d/%d)",
-            is_eco ? "ECO" : "PRECISION", blocks_ok, adc_errors, overflow_drops, last_ch1, last_ch2, last_ch1 / 16,
-            last_ch2 / 16);
+        LOG_INF("sEMG SAADC diferencial L-R (%s, 100x): blocos=%u falhas_adc=%u descartes=%u diff_pcm16=%d (PCM12=%d)",
+            is_eco ? "ECO" : "PRECISION", blocks_ok, adc_errors, overflow_drops, last_ch1, last_ch1 / 16);
         blocks_ok = adc_errors = overflow_drops = 0;
         next_report = now + 5000;
       }
@@ -288,7 +296,7 @@ int semg_adc_init(void)
   state.ready = true;
   k_spin_unlock(&semg_lock, key);
 
-  LOG_INF("sEMG SAADC pronto: CH1=P0.04 (AIN1/A0) + CH2=P0.07 (AIN5/A3), %u-bit, ADC_GAIN_1_6 (0-3.6 V), timer=%s",
+  LOG_INF("sEMG SAADC diferencial (L-R)*100 pronto: L=P0.04 (AIN0/A0) - R=P0.07 (AIN3/A3), %u-bit, ADC_GAIN_1_6 (0-3.6 V), timer=%s",
       semg_channels[0].resolution, timer_dev->name);
   return 0;
 }

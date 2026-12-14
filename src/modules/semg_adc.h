@@ -6,7 +6,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/** Initialize physical 2-channel SAADC (P0.04/AIN1 + P0.07/AIN5) and 16 MHz timer. */
+/** Initialize physical 2-channel SAADC (P0.04/AIN0 + P0.07/AIN3) and 16 MHz timer. */
 int semg_adc_init(void);
 
 /** True when both SAADC channels and the 16 MHz hardware timer initialized cleanly. */

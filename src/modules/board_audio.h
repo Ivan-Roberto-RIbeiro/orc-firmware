@@ -49,4 +49,13 @@ int board_audio_read_block(int16_t samples[BOARD_AUDIO_BLOCK_SAMPLES], k_timeout
 void board_audio_bandpass_get(enum orc_profile_id profile, uint16_t* low, uint16_t* high);
 int board_audio_bandpass_set(enum orc_profile_id profile, uint16_t low, uint16_t high, uint32_t generation);
 
+/** Obter o ganho PGA analogico atual em dB (0..29 dB). */
+uint8_t board_audio_get_pga_gain(void);
+
+/** Ajustar o ganho PGA analogico em dB (0..29 dB). Retorna 0 em sucesso. */
+int board_audio_set_pga_gain(uint8_t gain_db);
+
+/** Incrementar ou decrementar o ganho PGA por delta_db (+1 ou -1 dB). */
+int board_audio_pga_gain_adjust(int8_t delta_db);
+
 #endif /* BOARD_AUDIO_H */
